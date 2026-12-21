@@ -14,7 +14,9 @@ Priority order:
 """
 import hashlib
 import os
+import re
 import socket
+import stat
 import subprocess
 import sys
 from urllib.parse import unquote
@@ -24,15 +26,102 @@ gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import GdkPixbuf
 
 
-def ipc(cmd, timeout=10):
+# ── Accounts ─────────────────────────────────────────────────────────────────
+# One daemon per Nextcloud account: the primary (`default`) listens on
+# ncrs.sock, a secondary account `<id>` on ncrs-<id>.sock. This process lives for
+# one file, so it routes by the accounts' config files (one open each, no
+# daemon round-trip): the account whose mount_point contains the file owns it.
+# See shell_integration/file-managers/PROTOCOL.md ("Accounts").
+_PRIMARY = 'default'
+_ID_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
+
+
+def _socket_dirs():
+    """Where the daemons put their sockets, as the daemon resolves it:
+    $XDG_RUNTIME_DIR, else a private per-uid directory under the temp dir
+    (/run/user/<uid> is tried first when unset: it is where this script
+    always looked)."""
+    xdg = os.environ.get('XDG_RUNTIME_DIR')
+    if xdg:
+        return [xdg]
+    uid = os.getuid()
+    return [f'/run/user/{uid}',
+            os.path.join(os.environ.get('TMPDIR') or '/tmp', f'ncrs-{uid}')]
+
+
+def _socket_name(acct_id):
+    return 'ncrs.sock' if acct_id == _PRIMARY else f'ncrs-{acct_id}.sock'
+
+
+def _find_socket(acct_id):
+    """The socket of account *acct_id* if it exists (one stat), else None."""
+    uid = os.getuid()
+    for d in _socket_dirs():
+        path = os.path.join(d, _socket_name(acct_id))
+        try:
+            if os.stat(d).st_uid == uid and stat.S_ISSOCK(os.lstat(path).st_mode):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _load_mount_point(config_path):
+    try:
+        with open(config_path, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('mount_point:'):
+                    val = line.split(':', 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val.rstrip('/')
+    except OSError:
+        pass
+    return None
+
+
+def _account_mounts(primary_mount):
+    """``[(account id, mount point)]`` from the config files: *primary_mount*
+    for the primary account, ``accounts/<id>.yaml`` for the others."""
+    out = []
+    if primary_mount:
+        out.append((_PRIMARY, primary_mount))
+    base = os.path.join(
+        os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+        'ncrs', 'accounts')
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for name in names:
+        ident, ext = os.path.splitext(name)
+        if ext != '.yaml' or ident == _PRIMARY or not _ID_RE.fullmatch(ident):
+            continue
+        mount = _load_mount_point(os.path.join(base, name))
+        if mount:
+            out.append((ident, mount))
+    return out
+
+
+def _owning_account(path, mounts):
+    """The id of the account whose mount point contains *path* (the deepest one
+    if mounts nest), or None."""
+    best = None
+    for ident, mount in mounts:
+        if path == mount or path.startswith(mount.rstrip('/') + '/'):
+            if best is None or len(mount) > len(best[1]):
+                best = (ident, mount)
+    return best[0] if best else None
+
+
+def ipc(cmd, timeout=10, sock=None):
+    """One request to a daemon: *sock* (default: the primary account's socket)."""
     # One command per line: a newline in a file name would end this request
     # and run the rest as a second command, so never send control characters.
     if any(ord(c) < 0x20 or c == '\x7f' for c in cmd):
         return None
-    sock = os.path.join(
-        os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}',
-        'ncrs.sock',
-    )
+    if sock is None:
+        sock = os.path.join(_socket_dirs()[0], 'ncrs.sock')
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -41,6 +130,20 @@ def ipc(cmd, timeout=10):
             return s.makefile('rb').readline().decode(errors='replace').strip()
     except Exception:
         return None
+
+
+def _socket_for_path(path):
+    """The socket to ask about *path*: that of the account whose mount point
+    contains it (None when that account's daemon is not running). A path under
+    no known mount goes to the primary account, as it always did: the daemon
+    answers `unknown` and the file is rendered locally."""
+    primary = _load_mount_point(os.path.join(
+        os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+        'ncrs', 'config.yaml'))
+    owner = _owning_account(path, _account_mounts(primary))
+    if owner is None:
+        return os.path.join(_socket_dirs()[0], 'ncrs.sock')
+    return _find_socket(owner)
 
 
 def main():
@@ -81,12 +184,13 @@ def main():
     # None (daemon slow/down) is treated as non-remote: exiftool is tried first,
     # and if the file truly isn't local, the FUSE read will fail and exiftool exits
     # non-zero — no silent download triggered.
-    status = ipc(f'STATUS {src_path}', timeout=3)
+    sock = _socket_for_path(src_path)
+    status = ipc(f'STATUS {src_path}', timeout=3, sock=sock) if sock else None
     is_remote = status in ('remote', 'downloading')
 
     if is_remote:
         # ── 2b. Remote file: ask daemon to fetch preview from Nextcloud ───────────
-        reply = ipc(f'THUMBNAIL {src_path}', timeout=15)
+        reply = ipc(f'THUMBNAIL {src_path}', timeout=15, sock=sock)
         if reply == 'ok' and os.path.exists(xdg_path):
             try:
                 write_thumbnail(GdkPixbuf.Pixbuf.new_from_file(xdg_path))
