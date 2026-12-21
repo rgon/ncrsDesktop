@@ -27,6 +27,26 @@ window (a 24 KiB `O_NOATIME` read) so it fails if the intercept guard is ever
 tightened below the kernel read-ahead size. The matching live/manual check is
 `scripts/perf_test_listing.py <mounted-dir>`.
 
+## Two accounts side by side (scenarios 38-42)
+
+`ncrs/multi_account.sh` (sourced by `scenarios.sh`) runs a second daemon,
+`ncrs --account second`, next to the primary one: its config is
+`~/.config/ncrs/accounts/second.yaml`, its socket `ncrs-second.sock`, its mount
+`/mnt/ncrs-second`, and its server is the second WebDAV service (`webdav2`, user
+`seconduser`). It reaches that server through `chunkdav.py` on loopback, which makes
+the proxy the fault point for that account alone: an iptables rule on its port cuts
+that account and nothing else, `--fail-write` answers it 503, and `--wipe-file` makes
+it play the server that revokes the account and requests a remote wipe. The scenarios
+check: (38) independent mounts, servers, caches and sockets, each `HELLO` answering
+its own mount point and account id; (39) `kill -9` of one daemon while the other keeps
+writing, then a restart; (40) one account's server down or answering 5xx, the other
+unaffected; (41) a third config with the primary's mount point (or a mount inside the
+second's, or either account's URL) is refused with a message naming both accounts and
+disturbs nothing; (42) a remote wipe of one account clears only its credentials and
+cache.
+
+To run just these: `E2E_ONLY=multi_account scripts/e2e.sh` (the whole suite otherwise).
+
 ## Run locally
 
 ```sh
@@ -45,7 +65,12 @@ Requires Docker (with `compose`) and `/dev/fuse`. The `ncrs` container needs
   test harness.
 - `ncrs/entrypoint.sh` — waits for WebDAV, writes the config, mounts, runs the
   scenarios, unmounts.
+- `webdav2` service — a second, independent rclone server (`seconduser:secondpass`) for the
+  second account.
 - `ncrs/scenarios.sh` — the data-loss assertions.
+- `ncrs/multi_account.sh` — the two-accounts scenarios (38-42).
+- `ncrs/chunkdav.py` — the Nextcloud-style proxy (chunked upload, locks, preconditions, fault
+  injection, a revoke-and-wipe mode).
 
 ## Environment notes
 
