@@ -17,6 +17,13 @@ pub struct MountOptions {
     pub bearer_token: Option<String>,
     pub auth_command: Option<String>,
     pub mount_point: PathBuf,
+    /// The config file these options were read from, when they were read from one.
+    /// Whatever rewrites the config on this daemon's behalf (the remote-wipe handler)
+    /// must write back to *this* file: with several accounts the global
+    /// [`config_path`] is only the primary's. Never serialised; `None` for options
+    /// built from a string or in-process.
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
     pub log_user: String,
     pub aggressive_prefetch: bool,
     pub http3: bool,
@@ -282,7 +289,7 @@ pub fn configuration_parser(yaml_conf: &str) -> Result<MountOptions, String> {
     let honor_server_locks = doc["honor_server_locks"].as_bool().unwrap_or(true);
     let app_lock_files = doc["app_lock_files"].as_bool().unwrap_or(true);
 
-    Ok(MountOptions { url, username, password, bearer_token, auth_command, mount_point, log_user, aggressive_prefetch, http3, max_concurrent_requests, offline: false, optimistic_listing, dir_cache_max_stale_mins, dir_cache_max_dirs, auto_keep_locally_modified_files, auto_keep_cached_files, read_ahead_bytes, cache_streamed_reads, cache_max_size_bytes, cache_auto_purge_days, cache_cleanup_interval_secs, keep_paths, exclude_folders, cleanup_stale_gio_temps, stale_gio_temp_mins, fuse_passthrough, allow_insecure_http, walker_rate_limit, walker_listings_per_sec, stream_uploads, stream_upload_threshold_mb, stream_disk_reserve_mb, honor_server_locks, app_lock_files })
+    Ok(MountOptions { url, username, password, bearer_token, auth_command, mount_point, config_path: None, log_user, aggressive_prefetch, http3, max_concurrent_requests, offline: false, optimistic_listing, dir_cache_max_stale_mins, dir_cache_max_dirs, auto_keep_locally_modified_files, auto_keep_cached_files, read_ahead_bytes, cache_streamed_reads, cache_max_size_bytes, cache_auto_purge_days, cache_cleanup_interval_secs, keep_paths, exclude_folders, cleanup_stale_gio_temps, stale_gio_temp_mins, fuse_passthrough, allow_insecure_http, walker_rate_limit, walker_listings_per_sec, stream_uploads, stream_upload_threshold_mb, stream_disk_reserve_mb, honor_server_locks, app_lock_files })
 }
 
 // ── Config file loading ───────────────────────────────────────────────────────
@@ -321,11 +328,19 @@ user: ""
 # allow_insecure_http: false
 "#;
 
-pub fn config_path() -> PathBuf {
+/// Directory holding everything ncrs keeps per user rather than per account
+/// (`~/.config/ncrs`): the primary account's `config.yaml` and the machine-wide
+/// desktop-integration state. Anything that is about this machine's desktop, not
+/// about one Nextcloud account, must be derived from here and not from
+/// [`config_path`], which names one account's file.
+pub fn config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config"))
         .join("ncrs")
-        .join("config.yaml")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.yaml")
 }
 
 /// Writes `content` to `path` readable only by the owner.
@@ -485,6 +500,7 @@ pub fn load_config() -> Result<MountOptions, String> {
         .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
 
     let mut opts = configuration_parser(&yaml)?;
+    opts.config_path = Some(path.clone());
 
     if opts.url.is_empty() {
         return Err(format!(
@@ -842,6 +858,22 @@ mod tests {
             auth_line,
         );
         configuration_parser(&yaml).unwrap()
+    }
+
+    #[test]
+    fn config_dir_holds_the_account_config_and_machine_wide_state() {
+        assert_eq!(config_path().parent().unwrap(), config_dir());
+        // The desktop store is per machine: it must not follow a config file into
+        // an account subdirectory.
+        assert_eq!(
+            crate::desktop::store::default_path(),
+            config_dir().join("desktop-profiles.json")
+        );
+    }
+
+    #[test]
+    fn options_parsed_from_a_string_name_no_config_file() {
+        assert!(minimal_config("password: \"p\"").config_path.is_none());
     }
 
     #[test]

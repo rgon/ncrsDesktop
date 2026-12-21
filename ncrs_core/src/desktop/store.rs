@@ -40,8 +40,11 @@ pub struct Store {
     pub applied: BTreeMap<String, String>,
 }
 
+/// Machine-wide, not per account: which file browsers ncrs supports on this desktop
+/// does not depend on which Nextcloud account is mounted. Derived from the config
+/// *directory*, so it stays put whichever account's config file a daemon runs on.
 pub fn default_path() -> PathBuf {
-    crate::config::config_path().with_file_name("desktop-profiles.json")
+    crate::config::config_dir().join("desktop-profiles.json")
 }
 
 impl Store {

@@ -10997,6 +10997,11 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
             let wipe_flag_monitor = wipe_flag.clone();
             let conn_monitor = filesystem.conn.clone();
             let cache_dir_monitor = filesystem.cache_ref().safe_lock().cache_dir.clone();
+            // A remote wipe must clear *this* daemon's account: the file it was
+            // configured from and its own keyring entry, never another account's.
+            let wipe_config_path = options.config_path.clone().unwrap_or_else(config::config_path);
+            let wipe_username = options.username.clone();
+            let wipe_url = options.url.clone();
             start_service("connectivity", move || {
                 loop {
                     if shutdown_monitor.load(Ordering::Relaxed) {
@@ -11061,9 +11066,15 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
                             match remote_wipe::check_wipe(&conn_monitor.clients.get(), &conn_monitor.base_url, conn_monitor.creds.secret()) {
                                 Ok(true) => {
                                     log::warn!("REMOTE WIPE requested by server — executing");
-                                    let config_path = config::config_path();
-                                    if let Err(e) = remote_wipe::execute_wipe(&cache_dir_monitor, &config_path) {
+                                    if let Err(e) = remote_wipe::execute_wipe(&cache_dir_monitor, &wipe_config_path) {
                                         log::error!("REMOTE_WIPE execution error: {}", e);
+                                    }
+                                    // Config credentials alone are not enough: load_config falls
+                                    // back to the keyring, so the app password would survive.
+                                    if let Some(user) = wipe_username.as_deref() {
+                                        if let Err(e) = config::delete_password_from_keyring(user, &wipe_url) {
+                                            log::debug!("REMOTE_WIPE: keyring entry not removed: {}", e);
+                                        }
                                     }
                                     if let Err(e) = remote_wipe::confirm_wipe(&conn_monitor.clients.get(), &conn_monitor.base_url, conn_monitor.creds.secret()) {
                                         log::warn!("REMOTE_WIPE: failed to confirm to server: {}", e);
