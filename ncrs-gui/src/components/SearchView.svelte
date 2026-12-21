@@ -33,9 +33,11 @@
 
     interface Props extends HTMLAttributes<HTMLElement> {
         onclose?: () => void;
+        /** The account to search; the parent re-creates this view on a switch. */
+        account?: string;
     }
 
-    let { onclose, ...restProps }: Props = $props();
+    let { onclose, account = "default", ...restProps }: Props = $props();
 
     // ── State ─────────────────────────────────────────────────────────────────
 
@@ -56,7 +58,7 @@
 
     onMount(async () => {
         try {
-            providers = await invoke<SearchProvider[]>("fetch_search_providers");
+            providers = await invoke<SearchProvider[]>("fetch_search_providers", { account });
         } catch (e) {
             console.error("fetch providers failed:", e);
         }
@@ -115,6 +117,7 @@
         const ids = [...selectedProviders];
         try {
             const r = await invoke<SearchResultGroup[]>("search_nextcloud", {
+                account,
                 term: query,
                 providerIds: ids,
             });

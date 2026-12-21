@@ -3,19 +3,32 @@
     import { listen } from "@tauri-apps/api/event";
     import { onMount } from "svelte";
 
-    let { initialServerUrl = "" }: { initialServerUrl?: string } = $props();
+    // `account`: the existing account being (re-)signed in; the primary by default.
+    // `addMode`: a new secondary account, which also asks for its name and gets its
+    // own suggested folder. `onback` leaves the add form.
+    let { initialServerUrl = "", account = "default", addMode = false, onback }: {
+        initialServerUrl?: string;
+        account?: string;
+        addMode?: boolean;
+        onback?: () => void;
+    } = $props();
     let serverUrl = $state(initialServerUrl);
+    let accountName = $state("");
     let status = $state<"idle" | "waiting" | "error">("idle");
     let errorMsg = $state("");
     let loginUrl = $state("");
     // null = a mount point is already configured (re-login keeps it), so the
     // folder field is hidden.
     let mountPoint = $state<string | null>(null);
+    let mountTouched = $state(false);
     let mountExists = $state(false);
     // Until setup_mount_point answers, null would read as "keep the configured
     // folder" and a fresh install would sign in with none.
     let mountLoaded = $state(false);
-    const canConnect = $derived(mountLoaded && (mountPoint === null || (!mountExists && mountPoint.trim().startsWith("/"))));
+    // Same rule as ncrs_core::account::AccountId; the backend validates again.
+    const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+    const idValid = $derived(!addMode || (ID_RE.test(accountName) && accountName !== "default"));
+    const canConnect = $derived(mountLoaded && idValid && (mountPoint === null || (!mountExists && mountPoint.trim().startsWith("/"))));
 
     // An existing folder may belong to another sync client (the official
     // client also defaults to ~/Nextcloud), so sign-in needs a new one.
@@ -25,6 +38,16 @@
         invoke<boolean>("path_exists", { path }).then(exists => {
             if (path === mountPoint?.trim()) mountExists = exists;
         });
+    });
+
+    // A new account's folder follows its name (~/Nextcloud-<name>) until the user edits it.
+    $effect(() => {
+        if (!addMode || mountTouched) return;
+        const name = accountName;
+        if (!ID_RE.test(name)) return;
+        invoke<string>("suggest_mount_point", { id: name }).then(mp => {
+            if (name === accountName && !mountTouched) mountPoint = mp;
+        }, () => {});
     });
 
     let unlisten: (() => void) | null = null;
@@ -39,19 +62,34 @@
         loginUrl = "";
 
         try {
-            loginUrl = await invoke<string>("start_login_flow", { serverUrl: trimmed, mountPoint: mountPoint?.trim() ?? null });
+            loginUrl = addMode
+                ? await invoke<string>("add_account", { id: accountName, serverUrl: trimmed, mountPoint: mountPoint?.trim() ?? null })
+                : await invoke<string>("start_login_flow", { account, serverUrl: trimmed, mountPoint: mountPoint?.trim() ?? null });
         } catch (e: unknown) {
             errorMsg = String(e);
             status = "error";
         }
     }
 
+    function cancelWaiting() {
+        invoke("cancel_login_flow").catch(() => {});
+        status = "idle";
+        errorMsg = "";
+    }
+
     onMount(() => {
-        invoke<string | null>("setup_mount_point")
-            .then(mp => { mountPoint = mp; }, () => { mountPoint = ""; })
-            .finally(() => { mountLoaded = true; });
-        const errP = listen<string>("login-error", (e) => {
-            errorMsg = e.payload;
+        if (addMode) {
+            mountPoint = "";
+            mountLoaded = true;
+        } else {
+            invoke<string | null>("setup_mount_point", { account })
+                .then(mp => { mountPoint = mp; }, () => { mountPoint = ""; })
+                .finally(() => { mountLoaded = true; });
+        }
+        const errP = listen<{ account: string; payload: string }>("login-error", (e) => {
+            // Only the account this form is signing in.
+            if (e.payload.account !== (addMode ? accountName : account)) return;
+            errorMsg = e.payload.payload;
             status = "error";
         });
         errP.then(fn => { unlisten = fn; });
@@ -72,6 +110,21 @@
     {#if status !== "waiting"}
         <!-- Form -->
         <div class="lv-form">
+            {#if addMode}
+                <label class="lv-label" for="account-name">Account name</label>
+                <input
+                    id="account-name"
+                    class="nc-input"
+                    type="text"
+                    placeholder="work"
+                    bind:value={accountName}
+                    autocomplete="off"
+                    spellcheck="false"
+                />
+                {#if accountName && !idValid}
+                    <p class="lv-error">Use lowercase letters, digits, "-" and "_" (up to 32), starting with a letter or digit. "default" is taken by the primary account.</p>
+                {/if}
+            {/if}
             <label class="lv-label" for="server-url">Nextcloud server</label>
             <input
                 id="server-url"
@@ -91,6 +144,7 @@
                     class="nc-input"
                     type="text"
                     bind:value={mountPoint}
+                    oninput={() => { mountTouched = true; }}
                     onkeydown={(e) => { if (e.key === "Enter") connect(); }}
                     spellcheck="false"
                 />
@@ -104,8 +158,11 @@
             {/if}
 
             <button class="nc-btn-primary lv-connect-btn" onclick={connect} disabled={!canConnect}>
-                Sign in with Nextcloud
+                {addMode ? "Add account" : "Sign in with Nextcloud"}
             </button>
+            {#if addMode && onback}
+                <button class="nc-btn-ghost" onclick={onback}>Back</button>
+            {/if}
         </div>
 
         <p class="lv-hint">
@@ -132,7 +189,7 @@
 
             <button
                 class="nc-btn-ghost lv-cancel-btn"
-                onclick={() => { status = "idle"; errorMsg = ""; }}
+                onclick={cancelWaiting}
             >
                 Cancel
             </button>
