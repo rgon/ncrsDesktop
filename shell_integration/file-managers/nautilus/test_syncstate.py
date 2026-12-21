@@ -9,6 +9,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -470,11 +471,15 @@ class TestInfoProviderSyncCache(unittest.TestCase):
         syncstate._POOL.submit = self._orig_submit
         syncstate.GLib.idle_add = self._orig_idle
         syncstate._send_command = self._orig_send
+        syncstate._ACCOUNTS.clear()
 
     def _make_provider(self, mount="/mnt/ncrs"):
         prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
-        prov._mount = mount
-        prov._mount_prefix = mount + "/"
+        # The primary account, already handshaken (active), mounted at `mount`.
+        syncstate._ACCOUNTS.clear()
+        syncstate._ACCOUNTS.register(
+            "default", "/nonexistent/ncrs.sock", mount=mount, active=True
+        )
         prov._poll_running = False
         prov._poll_skip = 0
         return prov
@@ -652,15 +657,21 @@ class TestDaemonVersionCheck(unittest.TestCase):
     def tearDown(self):
         syncstate._send_command = self._orig_send
 
+    def _account(self, config_mount="/from/config"):
+        syncstate._ACCOUNTS.clear()
+        return syncstate._ACCOUNTS.register(
+            "default", "/nonexistent/ncrs.sock", config_mount=config_mount
+        )
+
     def _run_check(self, reply):
         sent = []
         syncstate._send_command = lambda cmd: (sent.append(cmd), reply)[1]
-        prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
+        acct = self._account()
         import io
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            prov._check_daemon_version()
+            syncstate._check_daemon_version(acct)
         return sent, buf.getvalue()
 
     def _hello_ok(self, proto=None, mount="/mnt/ncrs"):
@@ -671,19 +682,17 @@ class TestDaemonVersionCheck(unittest.TestCase):
         """Like _run_check, but each command gets its own reply."""
         sent = []
         syncstate._send_command = lambda cmd: (sent.append(cmd), replies.get(cmd.split()[0], "unknown"))[1]
-        prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
-        prov._mount = "/from/config"
-        prov._mount_prefix = "/from/config/"
+        acct = self._account()
         import io
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            prov._check_daemon_version()
-        return prov, sent, buf.getvalue()
+            syncstate._check_daemon_version(acct)
+        return acct, sent, buf.getvalue()
 
     def tearDown(self):
         syncstate._send_command = self._orig_send
-        syncstate._DAEMON_MOUNT = None
+        syncstate._ACCOUNTS.clear()
 
     def test_says_hello_with_client_id_and_protocol(self):
         _, sent, _ = self._run_scripted({"HELLO": self._hello_ok()})
@@ -695,12 +704,11 @@ class TestDaemonVersionCheck(unittest.TestCase):
         self.assertIn(f"protocol v{syncstate.PROTOCOL_VERSION}", err)
 
     def test_hello_mount_point_wins_over_config(self):
-        prov, _, _ = self._run_scripted({"HELLO": self._hello_ok(mount="/home/u/Cloud")})
-        self.assertEqual(prov._mount, "/home/u/Cloud")
-        self.assertEqual(prov._mount_prefix, "/home/u/Cloud/")
-        menu = syncstate.NcrsMenuProvider.__new__(syncstate.NcrsMenuProvider)
-        menu._config_mount = "/from/config"
-        self.assertEqual(menu._mount, "/home/u/Cloud")
+        acct, _, _ = self._run_scripted({"HELLO": self._hello_ok(mount="/home/u/Cloud")})
+        self.assertEqual(acct.mount, "/home/u/Cloud")
+        # Routing follows the daemon's mount point, not the config's.
+        self.assertIs(syncstate._ACCOUNTS.route("/home/u/Cloud/a.txt"), acct)
+        self.assertIsNone(syncstate._ACCOUNTS.route("/from/config/a.txt"))
 
     def test_mismatched_version_warns(self):
         _, _, err = self._run_scripted({"HELLO": self._hello_ok(proto=syncstate.PROTOCOL_VERSION + 1)})
@@ -708,10 +716,10 @@ class TestDaemonVersionCheck(unittest.TestCase):
         self.assertIn("does not match", err)
 
     def test_v2_daemon_falls_back_to_version(self):
-        prov, sent, err = self._run_scripted({"VERSION": "2\t0.1.72"})
+        acct, sent, err = self._run_scripted({"VERSION": "2\t0.1.72"})
         self.assertEqual(sent, [f"HELLO nautilus {syncstate.PROTOCOL_VERSION}", f"VERSION {syncstate.PROTOCOL_VERSION}"])
         self.assertIn("does not match", err)
-        self.assertEqual(prov._mount, "/from/config")
+        self.assertEqual(acct.mount, "/from/config")
 
     def test_old_daemon_without_version_command_warns(self):
         # Pre-VERSION daemons reply "unknown" to every handshake.
@@ -746,6 +754,7 @@ class TestTargetedChangeRefresh(unittest.TestCase):
 
     def tearDown(self):
         syncstate._send_command = self._orig_send
+        syncstate._ACCOUNTS.clear()
         with syncstate._cache_lock:
             syncstate._dir_cache.clear()
             syncstate._dir_cache_ts.clear()
@@ -822,8 +831,10 @@ class TestTargetedChangeRefresh(unittest.TestCase):
 
         syncstate._send_command = fake
         prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
-        prov._mount = "/mnt/ncrs"
-        prov._mount_prefix = "/mnt/ncrs/"
+        syncstate._ACCOUNTS.clear()
+        syncstate._ACCOUNTS.register(
+            "default", "/nonexistent/ncrs.sock", mount="/mnt/ncrs", active=True
+        )
         prov._poll_running = True
         prov._poll_skip = 0
         prov._do_poll_changes()
@@ -852,8 +863,10 @@ class TestTargetedChangeRefresh(unittest.TestCase):
             ])
             syncstate._send_command = lambda cmd: entries if cmd == "FILE_CHANGES" else ""
             prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
-            prov._mount = mount
-            prov._mount_prefix = mount + "/"
+            syncstate._ACCOUNTS.clear()
+            syncstate._ACCOUNTS.register(
+                "default", "/nonexistent/ncrs.sock", mount=mount, active=True
+            )
             prov._poll_running = True
             prov._poll_skip = 0
             prov._do_poll_changes()
@@ -873,6 +886,490 @@ class TestControlCharacterRefusal(unittest.TestCase):
         self.assertEqual(
             syncstate.query_status("/m/x\nPURGE_CACHE", sock_path="/nonexistent"), "unknown"
         )
+
+
+# ── Several accounts ──────────────────────────────────────────────────────────
+# One daemon per account: the primary on ncrs.sock, a secondary on
+# ncrs-<id>.sock. These tests run fake daemons on temp sockets; nothing here
+# reads the real runtime dir, config dir or any mount.
+
+class _FakeDaemon:
+    """A fake ncrs daemon: answers HELLO with its own mount point and account id,
+    everything else through *handler* (a ``line -> reply`` function)."""
+
+    def __init__(self, sock_path, mount, account_id="default", handler=None):
+        self.sock_path = sock_path
+        self.mount = mount
+        self.account_id = account_id
+        self.handler = handler or (lambda line: "unknown")
+        self.requests = []
+        self.connections = 0
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(sock_path)
+        self._srv.listen(16)
+        self._srv.settimeout(0.05)
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+        self._thread.start()
+
+    def _accept(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        conn.settimeout(0.2)
+        buf = b""
+        with conn:
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.decode()
+                    self.requests.append(line)
+                    if line.startswith("HELLO "):
+                        reply = (f"OK\t3\t0.1.93\t{self.mount}\t"
+                                 f"detaildir,events,accounts\t{self.account_id}")
+                    else:
+                        reply = self.handler(line)
+                    try:
+                        conn.sendall((reply + "\n").encode())
+                    except OSError:
+                        return
+
+    def stop(self, unlink=True):
+        self._stop.set()
+        self._thread.join(2)
+        self._srv.close()
+        if unlink:
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+
+class _MultiAccountCase(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.mkdtemp(prefix="ncrs_ma_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.runtime = os.path.join(self.tmp, "run")
+        self.config_home = os.path.join(self.tmp, "cfg")
+        os.makedirs(self.runtime)
+        os.makedirs(os.path.join(self.config_home, "ncrs", "accounts"))
+        env = patch.dict(os.environ, {
+            "XDG_RUNTIME_DIR": self.runtime,
+            "XDG_CONFIG_HOME": self.config_home,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        reg = patch.object(syncstate, "_ACCOUNTS", syncstate._Accounts())
+        reg.start()
+        self.addCleanup(reg.stop)
+        self.accounts = syncstate._ACCOUNTS
+        # Handshakes and idle callbacks run inline, so the tests are deterministic.
+        for target, attr, repl in (
+            (syncstate._POOL, "submit", lambda fn, *a: (fn(*a), None)[1]),
+            (syncstate.GLib, "idle_add", lambda fn, *a: (fn(*a), None)[1]),
+        ):
+            p = patch.object(target, attr, repl)
+            p.start()
+            self.addCleanup(p.stop)
+        self._daemons = []
+        self.addCleanup(self._stop_daemons)
+        with syncstate._cache_lock:
+            syncstate._dir_cache.clear()
+            syncstate._dir_cache_ts.clear()
+            syncstate._dir_inflight.clear()
+
+    def _stop_daemons(self):
+        for conn in getattr(syncstate._local, "conns", {}).values():
+            conn._close()
+        syncstate._local.conns = {}
+        for d in self._daemons:
+            d.stop()
+
+    def sock(self, acct_id="default"):
+        return os.path.join(self.runtime, syncstate._socket_name(acct_id))
+
+    def write_config(self, acct_id, mount):
+        base = os.path.join(self.config_home, "ncrs")
+        path = (os.path.join(base, "config.yaml") if acct_id == "default"
+                else os.path.join(base, "accounts", f"{acct_id}.yaml"))
+        with open(path, "w") as f:
+            f.write(f'url: "https://{acct_id}.example"\nmount_point: "{mount}"\n')
+
+    def start_daemon(self, mount, acct_id="default", handler=None):
+        d = _FakeDaemon(self.sock(acct_id), mount, acct_id, handler)
+        self._daemons.append(d)
+        return d
+
+    def provider(self):
+        prov = syncstate.NcrsInfoProvider.__new__(syncstate.NcrsInfoProvider)
+        prov._poll_running = False
+        prov._poll_skip = 0
+        return prov
+
+
+class TestAccountSocketNames(unittest.TestCase):
+    def test_primary_and_secondary_socket_names(self):
+        f = syncstate._account_id_from_socket_name
+        self.assertEqual(f("ncrs.sock"), "default")
+        self.assertEqual(f("ncrs-work.sock"), "work")
+        self.assertEqual(f("ncrs-a_b-1.sock"), "a_b-1")
+        self.assertEqual(f("ncrs-" + "a" * 32 + ".sock"), "a" * 32)
+
+    def test_invalid_ids_are_ignored(self):
+        f = syncstate._account_id_from_socket_name
+        for name in (
+            "ncrs-default.sock",   # `default` always means the unsuffixed socket
+            "ncrs-.sock",
+            "ncrs-Work.sock",      # upper case
+            "ncrs--x.sock",        # must start with a letter or digit
+            "ncrs-_x.sock",
+            "ncrs-" + "a" * 33 + ".sock",
+            "ncrs-a b.sock",
+            "ncrs-a.b.sock",
+            "ncrs-../x.sock",
+            "ncrs-x.sock.bak",
+            "ncrs.sock.bak",
+            "other.sock",
+            "ncrs-x",
+            "",
+        ):
+            self.assertIsNone(f(name), name)
+
+    def test_socket_names_round_trip(self):
+        for ident in ("default", "work", "a-b_c9"):
+            self.assertEqual(
+                syncstate._account_id_from_socket_name(syncstate._socket_name(ident)), ident
+            )
+
+
+class TestAccountDiscovery(_MultiAccountCase):
+    def test_discovers_every_account_socket_without_connecting(self):
+        a = self.start_daemon("/mnt/a")
+        b = self.start_daemon("/mnt/b", "work")
+        self.assertTrue(self.accounts.rescan(force=True))
+        self.assertEqual([x.id for x in self.accounts.accounts()], ["default", "work"])
+        self.assertEqual(a.connections + b.connections, 0, "discovery must not connect")
+
+    def test_ncrs_default_sock_and_regular_files_are_ignored(self):
+        self.start_daemon("/mnt/a")
+        # A socket under the reserved spelling, and a plain file under a valid one.
+        bogus = os.path.join(self.runtime, "ncrs-default.sock")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(bogus)
+        self.addCleanup(s.close)
+        open(os.path.join(self.runtime, "ncrs-plainfile.sock"), "w").close()
+        self.accounts.rescan(force=True)
+        self.assertEqual([x.id for x in self.accounts.accounts()], ["default"])
+
+    def test_config_files_alone_make_an_account_known(self):
+        self.write_config("default", "/mnt/a")
+        self.write_config("work", "/mnt/b")
+        open(os.path.join(self.config_home, "ncrs", "accounts", "BAD.yaml"), "w").close()
+        open(os.path.join(self.config_home, "ncrs", "accounts", "default.yaml"), "w").close()
+        self.accounts.rescan(force=True)
+        self.assertEqual([x.id for x in self.accounts.accounts()], ["default", "work"])
+        self.assertEqual(self.accounts.route("/mnt/b/x").id, "work")
+
+    def test_runtime_dir_fallback_without_xdg(self):
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}):
+            dirs = syncstate._socket_dirs()
+            self.assertEqual(dirs[0], f"/run/user/{os.getuid()}")
+            self.assertEqual(os.path.basename(dirs[1]), f"ncrs-{os.getuid()}")
+            self.assertEqual(syncstate._sock_path(), f"/run/user/{os.getuid()}/ncrs.sock")
+
+    def test_an_account_appearing_later_is_picked_up(self):
+        self.write_config("default", "/mnt/a")
+        self.start_daemon("/mnt/a")
+        self.accounts.rescan(force=True)
+        self.assertIsNone(self.accounts.route("/mnt/b/file"))
+        self.write_config("work", "/mnt/b")
+        self.start_daemon("/mnt/b", "work")
+        self.assertTrue(self.accounts.rescan(force=True))
+        self.assertEqual(self.accounts.route("/mnt/b/file").id, "work")
+        self.assertEqual(self.accounts.route("/mnt/a/file").id, "default")
+
+    def test_an_account_disappearing_is_dropped(self):
+        self.write_config("default", "/mnt/a")
+        self.start_daemon("/mnt/a")
+        work = self.start_daemon("/mnt/b", "work")
+        self.write_config("work", "/mnt/b")
+        self.accounts.rescan(force=True)
+        self.assertIsNotNone(self.accounts.route("/mnt/b/x"))
+        work.stop()
+        os.unlink(os.path.join(self.config_home, "ncrs", "accounts", "work.yaml"))
+        self.accounts.rescan(force=True)
+        self.assertIsNone(self.accounts.route("/mnt/b/x"))
+        self.assertEqual(self.accounts.route("/mnt/a/x").id, "default")
+
+    def test_rescan_is_throttled(self):
+        self.start_daemon("/mnt/a")
+        self.accounts.rescan(force=True)
+        self.start_daemon("/mnt/b", "work")
+        self.assertFalse(self.accounts.rescan(), "within the interval: no new look")
+        self.assertEqual(len(self.accounts.accounts()), 1)
+
+
+class TestAccountRouting(_MultiAccountCase):
+    def setUp(self):
+        super().setUp()
+        self.a = self.start_daemon("/mnt/ncrs", handler=lambda l: "synced")
+        self.b = self.start_daemon("/mnt/work", "work", handler=lambda l: "kept")
+        self.accounts.rescan(force=True)
+        for acct in self.accounts.accounts():
+            syncstate._check_daemon_version(acct)  # adopt the mount from HELLO
+        self.a.requests.clear()
+        self.b.requests.clear()
+
+    def test_hello_mount_points_build_the_routing_table(self):
+        self.assertEqual(self.accounts.route("/mnt/ncrs/a.txt").id, "default")
+        self.assertEqual(self.accounts.route("/mnt/work/a.txt").id, "work")
+        self.assertEqual(self.accounts.route("/mnt/work").id, "work")
+
+    def test_paths_outside_every_mount_are_unrouted(self):
+        for p in ("/home/u/x", "/mnt/ncrsx/a", "/mnt", "/mnt/work2/a"):
+            self.assertIsNone(self.accounts.route(p), p)
+
+    def test_commands_go_to_the_account_that_owns_the_path(self):
+        self.assertEqual(syncstate._send_command("STATUS /mnt/ncrs/f"), "synced")
+        self.assertEqual(syncstate._send_command("STATUS /mnt/work/f"), "kept")
+        syncstate._send_command("KEEP /mnt/work/g")
+        syncstate._send_command("EVICT /mnt/ncrs/g")
+        syncstate._send_command("DETAIL /mnt/work/g")
+        self.assertEqual(self.a.requests, ["STATUS /mnt/ncrs/f", "EVICT /mnt/ncrs/g"])
+        self.assertEqual(self.b.requests,
+                         ["STATUS /mnt/work/f", "KEEP /mnt/work/g", "DETAIL /mnt/work/g"])
+
+    def test_outside_paths_never_reach_a_daemon(self):
+        self.assertTrue(syncstate._send_command("STATUS /home/u/x").startswith("error"))
+        self.assertEqual(syncstate.query_status("/home/u/x"), "unknown")
+        self.assertEqual((self.a.requests, self.b.requests), ([], []))
+
+    def test_query_status_uses_the_owning_socket(self):
+        self.assertEqual(syncstate.query_status("/mnt/work/f"), "kept")
+        self.assertEqual(syncstate.query_status("/mnt/ncrs/f"), "synced")
+
+    def test_non_path_commands_follow_the_account_context(self):
+        with syncstate._account_ctx(self.accounts.route("/mnt/work/x")):
+            syncstate._send_command("FILE_CHANGES")
+        syncstate._send_command("CHANGES")  # no context: the primary account
+        self.assertEqual(self.b.requests, ["FILE_CHANGES"])
+        self.assertEqual(self.a.requests, ["CHANGES"])
+
+    def test_the_deepest_mount_wins(self):
+        c = self.start_daemon("/mnt/ncrs/work", "inner", handler=lambda l: "cached")
+        self.accounts.rescan(force=True)
+        inner = [a for a in self.accounts.accounts() if a.id == "inner"][0]
+        syncstate._check_daemon_version(inner)
+        self.assertEqual(self.accounts.route("/mnt/ncrs/work/doc").id, "inner")
+        self.assertEqual(self.accounts.route("/mnt/ncrs/other").id, "default")
+        self.assertEqual(syncstate._send_command("STATUS /mnt/ncrs/work/doc"), "cached")
+        self.assertEqual(c.requests[-1], "STATUS /mnt/ncrs/work/doc")
+
+
+class TestLazyConnections(_MultiAccountCase):
+    def test_no_connection_until_a_path_under_a_mount_is_looked_up(self):
+        a = self.start_daemon("/mnt/ncrs", handler=lambda l: "")
+        b = self.start_daemon("/mnt/work", "work", handler=lambda l: "")
+        self.write_config("default", "/mnt/ncrs")
+        self.write_config("work", "/mnt/work")
+        self.accounts.rescan(force=True)
+        prov = self.provider()
+        # A file nowhere near any mount: nothing is contacted.
+        prov.update_file_info_full(None, None, None, _FakeFileInfo("/home/u/x.txt"))
+        self.assertEqual((a.connections, b.connections), (0, 0))
+        # A file under the secondary mount: only that account is contacted.
+        prov.update_file_info_full(None, None, None, _FakeFileInfo("/mnt/work/d/x.txt"))
+        self.assertEqual(a.connections, 0)
+        self.assertGreater(b.connections, 0)
+        self.assertEqual(b.requests[0], f"HELLO nautilus {syncstate.PROTOCOL_VERSION}")
+        self.assertIn("DETAILDIR /mnt/work/d", b.requests)
+
+    def test_the_hello_mount_replaces_the_config_mount(self):
+        self.write_config("work", "/from/config")
+        self.start_daemon("/mnt/work", "work")
+        self.accounts.rescan(force=True)
+        self.assertEqual(self.accounts.route("/from/config/x").id, "work")
+        syncstate._check_daemon_version(self.accounts.route("/from/config/x"))
+        self.assertIsNone(self.accounts.route("/from/config/x"))
+        self.assertEqual(self.accounts.route("/mnt/work/x").id, "work")
+
+    def test_an_account_without_config_learns_its_mount_from_hello(self):
+        self.start_daemon("/mnt/work", "work")
+        syncstate._rescan_accounts()
+        self.assertEqual(self.accounts.route("/mnt/work/x").id, "work")
+
+
+class TestInfoProviderManyAccounts(_MultiAccountCase):
+    def setUp(self):
+        super().setUp()
+        self.a = self.start_daemon(
+            "/mnt/ncrs",
+            handler=lambda l: "f.txt\tkept\t\tRGDNVW\tAlice\t100" if l.startswith("DETAILDIR") else "error")
+        self.b = self.start_daemon(
+            "/mnt/work", "work",
+            handler=lambda l: "f.txt\tremote\tShared by you\t\tBob\t0" if l.startswith("DETAILDIR") else "error")
+        self.write_config("default", "/mnt/ncrs")
+        self.write_config("work", "/mnt/work")
+        self.accounts.rescan(force=True)
+        self.prov = self.provider()
+
+    def test_emblems_come_from_the_right_account(self):
+        fa = _FakeFileInfo("/mnt/ncrs/f.txt")
+        fb = _FakeFileInfo("/mnt/work/f.txt")
+        for fi in (fa, fb):
+            self.assertEqual(self.prov.update_file_info_full(None, None, None, fi),
+                             syncstate.Nautilus.OperationResult.COMPLETE)
+        self.assertEqual(fa.attrs.get("ncrs_owner"), "Alice")
+        self.assertEqual(fa.attrs.get("ncrs_sync"), "Kept locally")
+        self.assertEqual(fb.attrs.get("ncrs_owner"), "Bob")
+        self.assertIn(syncstate._EMBLEM_SHARED, fb.emblems)
+        self.assertNotIn(syncstate._EMBLEM_SHARED, fa.emblems)
+
+    def test_a_dead_account_does_not_affect_the_others(self):
+        self.b.stop(unlink=False)  # socket file stays, nobody listens: ECONNREFUSED
+        fa = _FakeFileInfo("/mnt/ncrs/f.txt")
+        fb = _FakeFileInfo("/mnt/work/f.txt")
+        self.prov.update_file_info_full(None, None, None, fb)
+        self.prov.update_file_info_full(None, None, None, fa)
+        self.assertEqual(fb.emblems, [])
+        self.assertEqual(fb.attrs, {})
+        self.assertEqual(fa.attrs.get("ncrs_owner"), "Alice")
+        work = self.accounts.route("/mnt/work/f.txt")
+        self.assertFalse(work.available(), "the dead account is paused, not retried per file")
+        self.assertTrue(self.accounts.route("/mnt/ncrs/f.txt").available())
+
+    def test_a_dead_account_costs_one_attempt_per_pause(self):
+        self.b.stop(unlink=False)
+        work = self.accounts.route("/mnt/work/x")
+        attempts = []
+        orig = socket.socket.connect
+
+        def counting(self_s, addr):
+            attempts.append(addr)
+            return orig(self_s, addr)
+
+        with patch.object(socket.socket, "connect", counting):
+            for _ in range(20):
+                syncstate._send_command("STATUS /mnt/work/x")
+        # One failed send = two connect attempts (the retry); the pause covers the rest.
+        self.assertLessEqual(len(attempts), 2)
+        self.assertGreater(work._down_until, time.monotonic())
+
+    def test_a_restarted_daemon_is_used_again(self):
+        self.b.stop()
+        work = self.accounts.route("/mnt/work/x")
+        self.assertTrue(syncstate._send_command("STATUS /mnt/work/x").startswith("error"))
+        self.assertFalse(work.available())
+        self.b = self.start_daemon("/mnt/work", "work", handler=lambda l: "kept")
+        self.accounts.rescan(force=True)  # sees a new socket file
+        self.assertTrue(work.available(), "a new socket resets the pause")
+        self.assertEqual(syncstate._send_command("STATUS /mnt/work/x"), "kept")
+
+    def test_polling_runs_per_account_and_stays_inside_each_mount(self):
+        mount_a = os.path.join(self.tmp, "ma")
+        mount_b = os.path.join(self.tmp, "mb")
+        os.makedirs(mount_a)
+        os.makedirs(mount_b)
+        self.a.stop()
+        self.b.stop()
+        a = self.start_daemon(mount_a, handler=lambda l: (
+            f"A:{mount_a}/new_a.txt\tA:{mount_b}/stolen.txt" if l == "FILE_CHANGES" else ""))
+        b = self.start_daemon(mount_b, "work", handler=lambda l: (
+            f"A:{mount_b}/new_b.txt" if l == "FILE_CHANGES" else ""))
+        self.accounts.rescan(force=True)
+        for acct in self.accounts.accounts():
+            acct.active = True
+            syncstate._check_daemon_version(acct)
+        self.prov._poll_running = True
+        self.prov._do_poll_changes()
+        self.assertTrue(os.path.exists(os.path.join(mount_a, "new_a.txt")))
+        self.assertTrue(os.path.exists(os.path.join(mount_b, "new_b.txt")))
+        self.assertFalse(os.path.exists(os.path.join(mount_b, "stolen.txt")),
+                         "an account may only change files inside its own mount")
+        self.assertIn("FILE_CHANGES", a.requests)
+        self.assertIn("CHANGES", b.requests)
+
+    def test_a_dead_account_is_skipped_by_the_poll(self):
+        self.b.stop(unlink=False)
+        for acct in self.accounts.accounts():
+            acct.active = True
+            syncstate._check_daemon_version(acct)
+        self.prov._poll_running = True
+        self.prov._do_poll_changes()  # must neither raise nor hang
+        self.assertFalse(self.prov._poll_running)
+        self.assertIn("FILE_CHANGES", self.a.requests)
+
+    def test_menu_actions_follow_each_path_to_its_account(self):
+        menu = syncstate.NcrsMenuProvider.__new__(syncstate.NcrsMenuProvider)
+        files = [
+            types.SimpleNamespace(
+                get_uri_scheme=lambda: "file",
+                get_location=lambda p=p: types.SimpleNamespace(get_path=lambda: p))
+            for p in ("/mnt/ncrs/x", "/mnt/work/y", "/elsewhere/z")
+        ]
+        paths = []
+        syncstate.Nautilus.MenuItem = lambda **kw: types.SimpleNamespace(
+            connect=lambda sig, cb, p=None: paths.append(p) if p is not None else None)
+        try:
+            menu.get_file_items(None, files)
+        finally:
+            syncstate.Nautilus.MenuItem = lambda **kw: types.SimpleNamespace(connect=lambda *a: None)
+        self.assertEqual(paths[0], ["/mnt/ncrs/x", "/mnt/work/y"])
+        with patch.object(syncstate, "_poll_keep_done", lambda p: None):
+            menu._on_keep_locally(None, paths[0])
+        self.assertIn("KEEP /mnt/ncrs/x", self.a.requests)
+        self.assertIn("KEEP /mnt/work/y", self.b.requests)
+        self.assertNotIn("KEEP /mnt/work/y", self.a.requests)
+
+
+class TestSearchAcrossAccounts(_MultiAccountCase):
+    GROUP = '[{"provider_id":"files","provider_name":"Files","entries":[{"title":"%s"}]}]'
+
+    def _setup(self, with_dead=False):
+        self.start_daemon("/mnt/ncrs", handler=lambda l: self.GROUP % "one" if l.startswith("SEARCH") else "")
+        w = self.start_daemon("/mnt/work", "work",
+                              handler=lambda l: self.GROUP % "two" if l.startswith("SEARCH") else "")
+        self.write_config("default", "/mnt/ncrs")
+        self.write_config("work", "/mnt/work")
+        self.accounts.rescan(force=True)
+        if with_dead:
+            w.stop(unlink=False)
+
+    def test_results_of_every_account_are_merged(self):
+        self._setup()
+        groups, err = syncstate._search_all_accounts("report")
+        self.assertIsNone(err)
+        self.assertEqual([g["provider_name"] for g in groups], ["Files (default)", "Files (work)"])
+        self.assertEqual([g["entries"][0]["title"] for g in groups], ["one", "two"])
+
+    def test_one_dead_account_leaves_the_others_results_unlabelled(self):
+        self._setup(with_dead=True)
+        groups, err = syncstate._search_all_accounts("report")
+        self.assertIsNone(err)
+        self.assertEqual([g["provider_name"] for g in groups], ["Files"])
+
+    def test_every_account_failing_reports_the_error(self):
+        groups, err = syncstate._search_all_accounts("report")
+        self.assertIsNone(groups)
+        self.assertTrue(err.startswith("error"))
 
 
 if __name__ == "__main__":
