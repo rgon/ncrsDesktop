@@ -142,6 +142,14 @@ jobs:
       - name: Check every thread pool and service is documented
         run: bash scripts/check-thread-sites.sh
 
+      # The adapters route a path to the account that mounts it; these guard that and
+      # the single-account behaviour. Fake daemons on temp sockets, no desktop needed.
+      - name: Test the Nautilus, search and thumbnailer adapters
+        run: |
+          for d in shell_integration/file-managers/nautilus shell_integration/gnome-search shell_integration/thumbnailer; do
+            python3 -I -m unittest discover -s "$d"
+          done
+
       - name: Build .deb
         if: steps.binary-cache.outputs.cache-hit != 'true'
         run: bash scripts/build-deb.sh --skip-build --require-dolphin
