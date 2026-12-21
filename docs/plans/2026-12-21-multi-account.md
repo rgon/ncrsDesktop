@@ -1,6 +1,6 @@
 # Multiple Nextcloud accounts (primary + secondary)
 
-Status: in progress on branch `feat/multi-account` (2026-12-21).
+Status: implemented on branch `feat/multi-account` (2026-12-21); see "What landed" at the end.
 
 ## Story
 
@@ -146,3 +146,34 @@ the branches are cherry-picked onto `feat/multi-account` one at a time.
 - Do secondaries get desktop integration (indexer exclusions, thumbnailers) on by default, or
   only when the user enables it per account? Default proposed: on, same as the primary, since
   an un-excluded mount is a crawl storm.
+
+## What landed
+
+Step 0, the foundation and wave 2 (A–G) are merged on `feat/multi-account`, plus:
+
+- **Remote wipe now ends the session.** The e2e for two accounts exposed that the connectivity
+  monitor only raised the shutdown flag after a wipe, while the main thread waits for the FUSE
+  session to end: a wiped daemon (single-account too) kept running with the mount live.
+  `handoff::end_session` now unmounts (`fusermount -u`, never lazy) and aborts the connection if
+  a program still holds the mount; `ncrs` exits 0 on a wipe so `Restart=on-failure` does not loop.
+- One routing function (`account::resolve_in`) and one cache-key function
+  (`url_to_dir_name`) shared by the daemon, the CLI tools and the GUI, instead of copies.
+- CI runs the Python adapter tests; `scripts/remote-build.sh` builds, lints, tests and runs both
+  e2e suites on a Docker host without a local toolchain.
+
+Behaviour changes worth knowing:
+
+- A daemon the GUI starts as a systemd unit now counts as externally owned: quitting the GUI
+  leaves its mount and process running (before, the GUI unmounted it). This also applies to the
+  primary account.
+- `restart_account` on a unit-run daemon is `systemctl stop` + `start`, so a changed mount point
+  takes effect.
+- Plugins stay primary-only (one set of credentials); the Apps button is hidden for secondaries.
+
+Follow-ups, not done:
+
+- `config::rewrite_config_settings` and a `load_config_for(&AccountId)` that takes the account:
+  the GUI edits a secondary's YAML itself (`accounts.rs`). Move it into core and delete the copy.
+- A daemon `SHUTDOWN` IPC verb, so the GUI can stop a daemon it didn't start through systemd
+  without `fusermount -u`. Adds protocol surface; not decided.
+- KF5/Qt5 Dolphin build is only exercised by CI.
