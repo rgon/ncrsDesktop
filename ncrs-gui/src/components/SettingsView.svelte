@@ -2,6 +2,9 @@
     import { invoke } from "@tauri-apps/api/core";
     import { onMount } from "svelte";
 
+    // The account these settings belong to; the parent re-creates this view on a switch.
+    let { account = "default" }: { account?: string } = $props();
+
     interface ConfigSettings {
         mount_point: string;
         aggressive_prefetch: boolean;
@@ -67,7 +70,7 @@
 
     onMount(async () => {
         const [cfg, ver] = await Promise.all([
-            invoke<ConfigSettings>("get_config_values"),
+            invoke<ConfigSettings>("get_config_values", { account }),
             invoke<string>("get_app_version"),
         ]);
         settings = cfg;
@@ -80,7 +83,7 @@
 
     async function refreshIntegrations() {
         try {
-            integrations = await invoke<Integration[] | null>("list_integrations");
+            integrations = await invoke<Integration[] | null>("list_integrations", { account });
         } catch (err: unknown) {
             integrations = undefined;
             integrationError = String(err);
@@ -93,7 +96,7 @@
         integrationBusy = id;
         integrationError = "";
         try {
-            await invoke("set_integration", { id, mode });
+            await invoke("set_integration", { account, id, mode });
         } catch (err: unknown) {
             integrationError = String(err);
         } finally {
@@ -128,7 +131,7 @@
 
     async function refreshPassthroughStatus() {
         try {
-            passthroughStatus = await invoke<string | null>("get_passthrough_status");
+            passthroughStatus = await invoke<string | null>("get_passthrough_status", { account });
         } catch {
             passthroughStatus = null;
         }
@@ -141,7 +144,7 @@
         const enabled = (e.target as HTMLInputElement).checked;
         passthroughBusy = true;
         try {
-            await invoke("set_passthrough_enabled", { enabled });
+            await invoke("set_passthrough_enabled", { account, enabled });
             settings.fuse_passthrough = enabled;
         } catch (err: unknown) {
             errorMsg = String(err);
@@ -166,7 +169,7 @@
             walker_listings_per_sec: Math.min(1000, Math.max(1, Math.round(settings.walker_listings_per_sec || 10))),
         };
         try {
-            await invoke("save_config_values", { values: payload });
+            await invoke("save_config_values", { account, values: payload });
             settings = payload;
             status = "saved";
             setTimeout(() => { if (status === "saved") status = "idle"; }, 2500);
@@ -180,7 +183,7 @@
         remounting = true;
         errorMsg = "";
         try {
-            await invoke("remount");
+            await invoke("remount", { account });
         } catch (e: unknown) {
             errorMsg = String(e);
         } finally {
@@ -192,7 +195,7 @@
         purging = true;
         purgeMsg = "";
         try {
-            const cleared = await invoke<number>("purge_cache");
+            const cleared = await invoke<number>("purge_cache", { account });
             purgeMsg = `Cleared ${cleared} cached file${cleared === 1 ? "" : "s"}.`;
         } catch (e: unknown) {
             purgeMsg = `Failed: ${String(e)}`;
