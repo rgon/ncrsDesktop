@@ -130,4 +130,26 @@ mod tests {
         assert!(!config.contains("secret-tool"));
         assert!(config.contains("url: \"https://cloud.example.com\""));
     }
+
+    #[test]
+    fn wiping_one_account_leaves_another_accounts_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cache_a, cache_b) = (tmp.path().join("cache_a"), tmp.path().join("cache_b"));
+        for c in [&cache_a, &cache_b] {
+            fs::create_dir_all(c).unwrap();
+            fs::write(c.join("dir_cache.json"), "{}").unwrap();
+        }
+        let file_a = tmp.path().join("config.yaml");
+        let file_b = tmp.path().join("accounts").join("work.yaml");
+        fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        fs::write(&file_a, "url: \"https://a.example.com\"\npassword: \"secret-a\"\n").unwrap();
+        fs::write(&file_b, "url: \"https://b.example.com\"\npassword: \"secret-b\"\n").unwrap();
+
+        execute_wipe(&cache_b, &file_b).unwrap();
+
+        assert!(!cache_b.exists());
+        assert!(!fs::read_to_string(&file_b).unwrap().contains("secret-b"));
+        assert!(cache_a.join("dir_cache.json").exists());
+        assert!(fs::read_to_string(&file_a).unwrap().contains("secret-a"));
+    }
 }

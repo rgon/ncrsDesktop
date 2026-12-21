@@ -117,7 +117,10 @@ fn main() {
             }
         };
         match ncrs_core::configuration_parser(&yaml) {
-            Ok(o) => o,
+            Ok(mut o) => {
+                o.config_path = Some(path.clone());
+                o
+            }
             Err(e) => {
                 eprintln!("ncrs: {}", e);
                 std::process::exit(1);
