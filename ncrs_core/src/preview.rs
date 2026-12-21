@@ -276,10 +276,13 @@ fn fetch_preview_bytes(
     let url = format!("{}/core/preview", base);
     let size = px.to_string();
     let fid_str = fileid.to_string();
+    let file = preview_file_param(remote_path);
+    // `file` is Nextcloud's own path parameter of the preview call. A Nextcloud server names the file by `fileId` and ignores it;
+    // a server whose `oc:fileid` is only a label (the suite's WebDAV mount, where the file's name is its id) names it by this path.
     let resp = creds.apply(
         client.get(&url)
             .timeout(API_TIMEOUT)
-            .query(&[("fileId", &fid_str as &str), ("x", &size as &str), ("y", &size as &str), ("a", "0")])
+            .query(&[("fileId", &fid_str as &str), ("file", &file as &str), ("x", &size as &str), ("y", &size as &str), ("a", "0")])
     )
     .send()
     .map_err(|e| e.to_string())?;
@@ -290,6 +293,11 @@ fn fetch_preview_bytes(
     let bytes = resp.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string())?;
     log::debug!("GET_THUMB fileId={} {}ms {} {}", fileid, t0.elapsed().as_millis(), bytes.len(), remote_path.display());
     Ok(bytes)
+}
+
+/// The `file` query value for a preview: the remote path with exactly one leading slash.
+fn preview_file_param(remote_path: &Path) -> String {
+    format!("/{}", remote_path.to_string_lossy().trim_start_matches('/'))
 }
 
 /// NC's preview API returns JPEG even for JPEG source files. Convert to PNG
@@ -609,6 +617,12 @@ mod tests {
         assert!(is_audio(Path::new("/Music/track.FLAC")));
         assert!(!is_audio(Path::new("/Music/cover.jpg")));
         assert!(!is_audio(Path::new("/Music/album")));
+    }
+
+    #[test]
+    fn preview_file_param_has_one_leading_slash() {
+        assert_eq!(preview_file_param(Path::new("a/b.jpg")), "/a/b.jpg");
+        assert_eq!(preview_file_param(Path::new("/a/b.jpg")), "/a/b.jpg");
     }
 
     #[test]
