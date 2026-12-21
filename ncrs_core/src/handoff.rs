@@ -691,6 +691,38 @@ pub(crate) fn resend_in_flight() {
     }
 }
 
+/// Ends this daemon's own FUSE session from the inside, for when there is nothing
+/// left to serve (a remote wipe). The main thread sits in the session until it
+/// ends, so merely raising the shutdown flag never gets it out.
+///
+/// A plain `fusermount -u` first: it ends the session cleanly and refuses while a
+/// program still has files open there. Never a lazy detach (see
+/// `prepare_mount_point`). If it refuses, abort the connection instead: the data
+/// is gone, so waiting for the last program to let go would keep a wiped account's
+/// mount alive for as long as it likes; its requests fail ENOTCONN and the session
+/// ends. Safe to call more than once.
+pub(crate) fn end_session(mount_point: &Path) {
+    let Some(dev) = fuse_mount_dev(mount_point) else {
+        return; // not mounted (any more): the session is already over
+    };
+    for bin in ["fusermount3", "fusermount"] {
+        match std::process::Command::new(bin).arg("-u").arg("--").arg(mount_point).output() {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => {
+                log::warn!(
+                    "end_session: {} -u {} refused: {}",
+                    bin,
+                    mount_point.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                break; // the binary exists and said no: do not ask a second one
+            }
+            Err(_) => continue, // not installed under this name
+        }
+    }
+    abort_connection(dev);
+}
+
 /// The session ended for good (unmounted, or the connection was aborted): tell
 /// the keeper to let go, so the connection is not kept for a successor that
 /// would find nothing to serve.

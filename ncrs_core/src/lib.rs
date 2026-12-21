@@ -11006,6 +11006,7 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
             let wipe_config_path = options.config_path.clone().unwrap_or_else(config::config_path);
             let wipe_username = options.username.clone();
             let wipe_url = options.url.clone();
+            let wipe_mount = options.mount_point.clone();
             start_service("connectivity", move || {
                 loop {
                     if shutdown_monitor.load(Ordering::Relaxed) {
@@ -11085,6 +11086,9 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
                                     }
                                     wipe_flag_monitor.store(true, Ordering::Relaxed);
                                     shutdown_monitor.store(true, Ordering::Relaxed);
+                                    // The main thread waits for the FUSE session, which only
+                                    // ends when the mount does: let go of it.
+                                    handoff::end_session(&wipe_mount);
                                     break;
                                 }
                                 Ok(false) => {
