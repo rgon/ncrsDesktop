@@ -236,6 +236,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
     }
 
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
     #[test]
     fn concurrent_transactions_lose_no_update() {
         const THREADS: usize = 8;
@@ -266,6 +267,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
     #[test]
     fn a_second_lock_waits_for_the_first() {
         let dir = tempfile::tempdir().unwrap();
