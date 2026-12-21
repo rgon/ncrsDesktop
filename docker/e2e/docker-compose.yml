@@ -20,6 +20,22 @@ services:
     volumes:
       - webdav-data:/data
 
+  # A second, independent WebDAV server for the second account (scenarios 38-42):
+  # another host, another user, its own data, so the two accounts' URLs differ and
+  # so do their cache directories.
+  webdav2:
+    image: rclone/rclone:1.71
+    command:
+      - serve
+      - webdav
+      - /data
+      - --addr=:80
+      - --baseurl=/remote.php/dav/files/seconduser
+      - --user=seconduser
+      - --pass=secondpass
+    volumes:
+      - webdav2-data:/data
+
   ncrs:
     build:
       context: ../..
@@ -28,9 +44,16 @@ services:
         PREBUILT_BINARY: ${PREBUILT_BINARY:-0}
     depends_on:
       - webdav
+      - webdav2
     environment:
       WEBDAV_HOST: webdav
+      SECOND_HOST: webdav2
+      SECOND_USER: seconduser
+      SECOND_PASS: secondpass
       RUST_LOG: info
+      # Run only the named group of scenarios (scenarios.sh: E2E_ONLY), e.g.
+      # E2E_ONLY=multi_account scripts/e2e.sh. Empty: the whole suite.
+      E2E_ONLY: ${E2E_ONLY:-}
     # FUSE inside the container needs the fuse device and mount capability.
     devices:
       - /dev/fuse
@@ -44,3 +67,4 @@ services:
 
 volumes:
   webdav-data:
+  webdav2-data:

@@ -46,10 +46,18 @@ With --expire-session MARKER:COUNT, the first COUNT assembling MOVEs whose Desti
 contains MARKER find their session gone, as Nextcloud's cleanup of uploads unfinished
 for a day leaves it: the session is deleted and the MOVE gets 404 (logged as EXPIRED).
 
+With --wipe-file PATH, the "server" can revoke the account's credentials and ask for a
+remote wipe, as Nextcloud does: while PATH exists, every request is refused with 401
+except Nextcloud's wipe endpoints, where POST /index.php/core/wipe/check answers
+{"wipe": true} (logged as WIPE_CHECK) and POST /index.php/core/wipe/success is accepted
+(logged as WIPE_SUCCESS). Without PATH the endpoints answer 404 as a server without a wipe
+request does, and nothing is refused.
+
 Usage: chunkdav.py <listen-port> <upstream-host> <log-file>
                    [--slow MARKER:SECONDS] [--slow-write MARKER:SECONDS]
                    [--fail-write MARKER:STATUS:COUNT] [--locked MARKER:OWNER:TYPE]
                    [--fail-chunk-file PATH] [--expire-session MARKER:COUNT]
+                   [--wipe-file PATH]
 """
 import base64
 import http.client
@@ -70,9 +78,13 @@ FAIL_MARK, FAIL_STATUS, FAIL_LEFT = None, 0, 0
 LOCK_MARK, LOCK_OWNER, LOCK_TYPE = None, "", "0"
 FAIL_CHUNK_FILE = None
 EXPIRE_MARK, EXPIRE_LEFT = None, 0
+WIPE_FILE = None
 for flag, spec in zip(sys.argv[4::2], sys.argv[5::2]):
     if flag == "--fail-chunk-file":
         FAIL_CHUNK_FILE = spec
+        continue
+    if flag == "--wipe-file":
+        WIPE_FILE = spec
         continue
     if flag == "--expire-session":
         EXPIRE_MARK, count = spec.rsplit(":", 1)
@@ -227,6 +239,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         global FAIL_LEFT
         data = self.body()
         path = urllib.parse.urlsplit(self.path).path
+        if path in ("/index.php/core/wipe/check", "/index.php/core/wipe/success"):
+            if not (WIPE_FILE and os.path.exists(WIPE_FILE)):
+                return self.reply(404)
+            if path.endswith("/check"):
+                log("WIPE_CHECK")
+                return self.reply(200, [("Content-Type", "application/json")], b'{"wipe": true}')
+            log("WIPE_SUCCESS")
+            return self.reply(200, [("Content-Type", "application/json")], b"{}")
+        if WIPE_FILE and os.path.exists(WIPE_FILE):
+            log("REVOKED %s %s" % (self.command, urllib.parse.unquote(path)))
+            return self.reply(401, [("WWW-Authenticate", 'Basic realm="revoked"')])
         dest = urllib.parse.urlsplit(self.headers.get("Destination", "")).path
         if WSLOW_MARK and self.command in ("PUT", "MOVE"):
             if WSLOW_MARK in path or WSLOW_MARK in dest:

@@ -44,7 +44,7 @@ COPY --from=binary /ncrs /usr/local/bin/ncrs
 COPY --from=binary /ncrs-passthrough /usr/libexec/ncrs/ncrs-passthrough
 RUN chmod 0755 /usr/libexec/ncrs/ncrs-passthrough \
     && setcap cap_sys_admin=ep /usr/libexec/ncrs/ncrs-passthrough
-COPY docker/e2e/ncrs/entrypoint.sh docker/e2e/ncrs/scenarios.sh docker/e2e/ncrs/chunkdav.py docker/e2e/ncrs/fake_systemd.py /e2e/
-RUN chmod +x /usr/local/bin/ncrs /e2e/entrypoint.sh /e2e/scenarios.sh /e2e/chunkdav.py /e2e/fake_systemd.py
+COPY docker/e2e/ncrs/entrypoint.sh docker/e2e/ncrs/scenarios.sh docker/e2e/ncrs/chunkdav.py docker/e2e/ncrs/fake_systemd.py docker/e2e/ncrs/multi_account.sh /e2e/
+RUN chmod +x /usr/local/bin/ncrs /e2e/entrypoint.sh /e2e/scenarios.sh /e2e/chunkdav.py /e2e/fake_systemd.py /e2e/multi_account.sh
 
 ENTRYPOINT ["/e2e/entrypoint.sh"]
