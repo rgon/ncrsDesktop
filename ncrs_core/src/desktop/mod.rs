@@ -705,6 +705,7 @@ mod tests {
         assert_eq!(rc_excludes(&f), vec!["/mnt/b/"]);
     }
 
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
     #[test]
     fn concurrent_daemons_lose_no_mode_change_and_leave_a_consistent_rc() {
         let f = fixture();

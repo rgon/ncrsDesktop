@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), RC);
     }
 
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
     #[test]
     fn concurrent_daemons_all_get_their_exclusion() {
         let (_d, env, rc, store) = setup();
