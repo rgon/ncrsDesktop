@@ -14,6 +14,9 @@ pub struct DetectEnv {
     pub data_dirs: Vec<PathBuf>,
     /// Library roots searched for adapter plugins (e.g. `/usr/lib`).
     pub lib_dirs: Vec<PathBuf>,
+    /// The user's XDG config directory, where indexers keep their settings
+    /// (`None`: resolve it from the environment when needed).
+    pub config_home: Option<PathBuf>,
 }
 
 impl DetectEnv {
@@ -43,7 +46,7 @@ impl DetectEnv {
         let lib_dirs = vec![PathBuf::from("/usr/lib"), PathBuf::from("/usr/local/lib"), PathBuf::from("/usr/lib64")];
         dedup(&mut bin_dirs);
         dedup(&mut data_dirs);
-        DetectEnv { bin_dirs, data_dirs, lib_dirs }
+        DetectEnv { bin_dirs, data_dirs, lib_dirs, config_home: None }
     }
 
     pub fn find_binary(&self, name: &str) -> Option<PathBuf> {

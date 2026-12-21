@@ -16,6 +16,12 @@
 //! publishes one immutable [`DesktopPolicy`] that the FUSE hot paths read via
 //! [`policy()`].
 //!
+//! One daemon runs per Nextcloud account, but profiles, indexer exclusions and
+//! the profile store are machine-wide. Every write to them is therefore a
+//! locked read-modify-write ([`store::Store::transact`]) that touches only this
+//! daemon's own mount point, and the in-memory copy is refreshed from disk so a
+//! choice made through one daemon is seen by the others.
+//!
 //! The service owns all of this. The GUI and `ncrs-ctl` only list and toggle
 //! whole profiles over IPC (`INTEGRATIONS`, `INTEGRATION_SET`); components are
 //! never exposed individually.
@@ -239,7 +245,8 @@ pub struct Manager {
 }
 
 impl Manager {
-    /// The service's manager: real environment, state persisted next to config.yaml.
+    /// The service's manager: real environment, state in the machine-wide
+    /// store shared with every other account's daemon.
     pub fn for_service(mount_point: PathBuf) -> Self {
         Self::new(mount_point, DetectEnv::from_env(), Some(store::default_path()), profiles::PROFILES, true)
     }
@@ -266,6 +273,7 @@ impl Manager {
     /// so installing or removing a browser takes effect without a restart.
     pub fn refresh(&self) {
         let mut st = self.state.safe_lock();
+        self.reload_locked(&mut st);
         self.detect_locked(&mut st);
         self.reconcile_locked(&mut st);
     }
@@ -309,6 +317,14 @@ impl Manager {
             .collect()
     }
 
+    /// Adopt what other daemons (or the CLI) wrote since we last looked: a mode
+    /// chosen through one account's daemon applies machine-wide.
+    fn reload_locked(&self, st: &mut State) {
+        if let Some(path) = &self.store_path {
+            st.store = Store::load(path);
+        }
+    }
+
     fn reconcile_locked(&self, st: &mut State) {
         let wanted = self.wanted_components(st);
         // In-process behaviour first: it is instant, while side effects may
@@ -320,43 +336,59 @@ impl Manager {
         // On the first pass also stop every unwanted component, so a side
         // effect recorded by a previous run (e.g. a Baloo exclusion for a
         // profile that has since been disabled) is undone. Deactivation only
-        // touches what the store says we applied, so this is a no-op otherwise.
-        let to_stop: Vec<ComponentId> = if std::mem::take(&mut st.first) {
+        // touches what the store says we applied for this mount point, so this
+        // is a no-op otherwise.
+        let to_stop: Vec<ComponentId> = if st.first {
             ALL_COMPONENTS.iter().copied().filter(|c| !wanted.contains(c)).collect()
         } else {
             st.active.difference(&wanted).copied().collect()
         };
-        let mut store_changed = false;
-        for id in to_stop {
-            let mut ctx = ComponentCtx { mount_point: &self.mount_point, env: &self.env, store: &mut st.store };
-            match component(id).deactivate(&mut ctx) {
-                Ok(()) => {
-                    st.active.remove(&id);
-                    store_changed = true;
+        if to_stop.is_empty() && to_start.is_empty() {
+            st.first = false;
+            return;
+        }
+        let mount_point = &self.mount_point;
+        let env = &self.env;
+        let apply = |store: &mut Store| -> (Vec<ComponentId>, Vec<ComponentId>) {
+            let mut stopped = Vec::new();
+            let mut started = Vec::new();
+            for &id in &to_stop {
+                let mut ctx = ComponentCtx { mount_point, env, store: &mut *store };
+                match component(id).deactivate(&mut ctx) {
+                    Ok(()) => stopped.push(id),
+                    Err(e) => log::warn!("desktop component {:?}: deactivate failed: {}", id, e),
                 }
-                Err(e) => log::warn!("desktop component {:?}: deactivate failed: {}", id, e),
             }
-        }
-        for id in to_start {
-            let mut ctx = ComponentCtx { mount_point: &self.mount_point, env: &self.env, store: &mut st.store };
-            if let Err(e) = component(id).activate(&mut ctx) {
-                // Still counts as active: its in-process behaviour applies, and
-                // the next refresh retries the side effect (activate is idempotent).
-                log::warn!("desktop component {:?}: activate failed: {}", id, e);
+            for &id in &to_start {
+                let mut ctx = ComponentCtx { mount_point, env, store: &mut *store };
+                if let Err(e) = component(id).activate(&mut ctx) {
+                    // Still counts as active: its in-process behaviour applies, and
+                    // the next refresh retries the side effect (activate is idempotent).
+                    log::warn!("desktop component {:?}: activate failed: {}", id, e);
+                }
+                started.push(id);
             }
-            st.active.insert(id);
-            store_changed = true;
-        }
-        if store_changed {
-            self.save_locked(st);
-        }
-    }
-
-    fn save_locked(&self, st: &State) {
-        if let Some(path) = &self.store_path {
-            if let Err(e) = st.store.save(path) {
-                log::warn!("cannot save desktop profile state to {}: {}", path.display(), e);
+            (stopped, started)
+        };
+        // Side effects run under the store lock, on the freshest copy, so two
+        // daemons never edit a shared indexer setting or the store at once.
+        let result = match &self.store_path {
+            Some(path) => Store::transact(path, apply).map(|(r, fresh)| {
+                st.store = fresh;
+                r
+            }),
+            None => Ok(apply(&mut st.store)),
+        };
+        match result {
+            Ok((stopped, started)) => {
+                st.first = false;
+                for id in stopped {
+                    st.active.remove(&id);
+                }
+                st.active.extend(started);
             }
+            // Nothing was applied: stay as we were and retry on the next refresh.
+            Err(e) => log::warn!("cannot update desktop profile state: {}", e),
         }
     }
 
@@ -364,6 +396,7 @@ impl Manager {
     /// adapter with a given client-id is connected right now.
     pub fn list(&self, is_connected: &dyn Fn(&str) -> bool) -> Vec<ProfileStatus> {
         let mut st = self.state.safe_lock();
+        self.reload_locked(&mut st);
         self.detect_locked(&mut st);
         self.reconcile_locked(&mut st);
         self.profiles
@@ -392,8 +425,14 @@ impl Manager {
             return Err(format!("unknown profile {:?}", id));
         };
         let mut st = self.state.safe_lock();
-        st.store.set_mode(profile.id, mode);
-        self.save_locked(&st);
+        match &self.store_path {
+            Some(path) => {
+                let (_, fresh) = Store::transact(path, |s| s.set_mode(profile.id, mode))
+                    .map_err(|e| format!("cannot save desktop profile state to {}: {}", path.display(), e))?;
+                st.store = fresh;
+            }
+            None => st.store.set_mode(profile.id, mode),
+        }
         log::info!("desktop profile {} set to {:?}", profile.id, mode);
         self.detect_locked(&mut st);
         self.reconcile_locked(&mut st);
@@ -460,6 +499,13 @@ mod tests {
         browser("dolphin", &[], &["org.kde.dolphin.desktop"], &["kio"]),
     ];
 
+    static MULTI_PROFILES: &[Profile] = &[
+        toolkit("kio", &["libKF6KIOCore.so.6"], &[ComponentId::Kio, ComponentId::Baloo]),
+        toolkit("gio", &["libgio-2.0.so.0"], &[ComponentId::Gio, ComponentId::Tracker]),
+        browser("nautilus", &["nautilus"], &[], &["gio"]),
+        browser("dolphin", &[], &["org.kde.dolphin.desktop"], &["kio"]),
+    ];
+
     struct Fixture {
         _dir: tempfile::TempDir,
         bin: PathBuf,
@@ -478,7 +524,9 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&apps).unwrap();
         std::fs::create_dir_all(lib.join("x86_64-linux-gnu")).unwrap();
-        let env = DetectEnv { bin_dirs: vec![bin.clone()], data_dirs: vec![share], lib_dirs: vec![lib.clone()] };
+        let config_home = dir.path().join("config");
+        std::fs::create_dir_all(&config_home).unwrap();
+        let env = DetectEnv { bin_dirs: vec![bin.clone()], data_dirs: vec![share], lib_dirs: vec![lib.clone()], config_home: Some(config_home) };
         let store = dir.path().join("desktop-profiles.json");
         Fixture { _dir: dir, bin, apps, lib, env, store }
     }
@@ -496,6 +544,19 @@ mod tests {
 
     fn manager(f: &Fixture) -> Manager {
         Manager::new(PathBuf::from("/mnt/nc"), f.env.clone(), Some(f.store.clone()), TEST_PROFILES, false)
+    }
+
+    /// One daemon of a multi-account setup: its own mount point, the machine's store.
+    fn daemon_at(f: &Fixture, mount: &str) -> Manager {
+        Manager::new(PathBuf::from(mount), f.env.clone(), Some(f.store.clone()), MULTI_PROFILES, false)
+    }
+
+    fn rc_path(f: &Fixture) -> PathBuf {
+        f.env.config_home.clone().unwrap().join("baloofilerc")
+    }
+
+    fn rc_excludes(f: &Fixture) -> Vec<String> {
+        indexer::baloo::excludes(&std::fs::read_to_string(rc_path(f)).unwrap())
     }
 
     fn enabled(m: &Manager) -> Vec<&'static str> {
@@ -599,5 +660,80 @@ mod tests {
         assert!(p.thumbnails.normal && p.thumbnails.large);
         assert!(p.sniff_probes.is_empty(), "KIO declares no probe until Qt's is measured");
         assert!(p.thumbnailer_guard.contains(&process::ProcessMatch::CmdlineContains("/kio/thumbnail.so")));
+    }
+
+    #[test]
+    fn two_daemons_share_modes_but_keep_their_own_indexer_exclusions() {
+        let f = fixture();
+        // Baloo is installed and the user already excludes a folder.
+        std::fs::write(rc_path(&f), "[General]\nexclude folders[$e]=/user/own/\n").unwrap();
+        std::fs::write(f.apps.join("org.kde.dolphin.desktop"), "[Desktop Entry]\n").unwrap();
+        let (a, b) = (daemon_at(&f, "/mnt/a"), daemon_at(&f, "/mnt/b"));
+        assert_eq!(enabled(&a), vec!["kio", "dolphin"]);
+        assert_eq!(enabled(&b), vec!["kio", "dolphin"]);
+        assert_eq!(rc_excludes(&f), vec!["/user/own/", "/mnt/a/", "/mnt/b/"]);
+        let applied = Store::load(&f.store).applied;
+        assert_eq!(applied.len(), 2, "one record per mount: {:?}", applied);
+
+        // The user turns Dolphin off through A: a machine-wide choice, which B adopts too.
+        a.set("dolphin", Mode::Off).unwrap();
+        assert!(enabled(&a).is_empty());
+        assert_eq!(b.list(&|_| false).into_iter().find(|p| p.id == "dolphin").unwrap().mode, Mode::Off);
+        assert!(enabled(&b).is_empty());
+        assert_eq!(rc_excludes(&f), vec!["/user/own/"], "both mounts' entries removed by their own daemons, the user's kept");
+        assert!(Store::load(&f.store).applied.is_empty());
+        assert_eq!(Store::load(&f.store).mode("dolphin"), Mode::Off);
+
+        // Back on through B; each daemon re-adds only its own.
+        b.set("dolphin", Mode::Auto).unwrap();
+        a.refresh();
+        assert_eq!(rc_excludes(&f), vec!["/user/own/", "/mnt/b/", "/mnt/a/"]);
+    }
+
+    #[test]
+    fn one_daemon_disabling_cannot_remove_the_other_mounts_exclusion() {
+        let f = fixture();
+        std::fs::write(rc_path(&f), "[General]\n").unwrap();
+        std::fs::write(f.apps.join("org.kde.dolphin.desktop"), "[Desktop Entry]\n").unwrap();
+        let (a, b) = (daemon_at(&f, "/mnt/a"), daemon_at(&f, "/mnt/b"));
+        a.refresh();
+        b.refresh();
+        // Only A has seen the mode change; B has not refreshed since.
+        a.set("dolphin", Mode::Off).unwrap();
+        let s = Store::load(&f.store);
+        assert_eq!(s.applied.len(), 1, "A removed exactly its own record");
+        assert_eq!(rc_excludes(&f), vec!["/mnt/b/"]);
+    }
+
+    #[test]
+    fn concurrent_daemons_lose_no_mode_change_and_leave_a_consistent_rc() {
+        let f = fixture();
+        std::fs::write(rc_path(&f), "[General]\nexclude folders[$e]=/user/own/\n").unwrap();
+        std::fs::write(f.apps.join("org.kde.dolphin.desktop"), "[Desktop Entry]\n").unwrap();
+        install_bin(&f, "nautilus");
+        let (a, b) = (std::sync::Arc::new(daemon_at(&f, "/mnt/a")), std::sync::Arc::new(daemon_at(&f, "/mnt/b")));
+        let (ta, tb) = (a.clone(), b.clone());
+        // A flips the profile that owns the indexer exclusion while B flips an unrelated one.
+        let h1 = std::thread::spawn(move || {
+            for i in 0..21 {
+                ta.set("dolphin", if i % 2 == 0 { Mode::On } else { Mode::Off }).unwrap();
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            for i in 0..21 {
+                tb.set("nautilus", if i % 2 == 0 { Mode::Off } else { Mode::On }).unwrap();
+                tb.refresh();
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+        a.refresh();
+        b.refresh();
+        let s = Store::load(&f.store);
+        assert_eq!((s.mode("dolphin"), s.mode("nautilus")), (Mode::On, Mode::Off), "neither daemon's last choice was lost");
+        let mut got = rc_excludes(&f);
+        got.sort();
+        assert_eq!(got, vec!["/mnt/a/", "/mnt/b/", "/user/own/"]);
+        assert_eq!(s.applied.len(), 2);
     }
 }
