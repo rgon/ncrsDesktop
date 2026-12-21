@@ -11,7 +11,7 @@
     import {
         mdiFolder, mdiAppsBox, mdiAccountCog, mdiLogout,
         mdiChevronDown, mdiClose, mdiMagnify, mdiBell,
-        mdiBellOutline, mdiAlertCircleOutline, mdiCog,
+        mdiBellOutline, mdiAlertCircleOutline, mdiCog, mdiPlus,
     } from '@mdi/js';
 
     import { onMount } from 'svelte';
@@ -23,7 +23,9 @@
     import PluginsView from '../components/PluginsView.svelte';
     import LoginView from '../components/LoginView.svelte';
     import SettingsView from '../components/SettingsView.svelte';
+    import AccountSwitcher from '../components/AccountSwitcher.svelte';
     import { getPluginComponent } from '../plugins/registry';
+    import { PRIMARY, avatarKey, pickAccount, type AccountEvent, type AccountView } from '../lib/accounts';
 
     // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -85,7 +87,7 @@
 
     // ── State ─────────────────────────────────────────────────────────────────
 
-    type View = "login" | "notifications" | "search" | "issues" | "plugins" | "settings" | `plugin:${string}`;
+    type View = "login" | "add-account" | "notifications" | "search" | "issues" | "plugins" | "settings" | `plugin:${string}`;
 
     let userInfo = $state<UserInfo | null>(null);
     let syncState = $state<string>("idle");
@@ -99,9 +101,23 @@
     // Last session's avatar, shown until (or instead of) the freshly fetched one.
     // The backend has to make an HTTP request for it, so without this the
     // initials placeholder shows on every window open.
-    let cachedAvatar = $state<string | null>((() => {
-        try { return localStorage.getItem("ncrs.avatar"); } catch (e) { return null; }
-    })());
+    function readCachedAvatar(id: string): string | null {
+        try { return localStorage.getItem(avatarKey(id)); } catch (e) { return null; }
+    }
+    function rememberedAccount(): string | null {
+        try { return localStorage.getItem("ncrs.account"); } catch (e) { return null; }
+    }
+
+    // ── Accounts ──────────────────────────────────────────────────────────────
+    // Every command below acts on `selected` (passed as `account`); events for any
+    // other account only update its dot in the switcher.
+    let accounts = $state<AccountView[]>([]);
+    let selected = $state<string>(rememberedAccount() ?? PRIMARY);
+    let accountStates = $state<Record<string, string>>({});
+    const isPrimary = $derived(selected === PRIMARY);
+    const multi = $derived(accounts.length > 1);
+
+    let cachedAvatar = $state<string | null>(readCachedAvatar(rememberedAccount() ?? PRIMARY));
     let activeView = $state<View>("notifications");
     let needsLogin = $state(false);
     let configServerUrl = $state("");
@@ -132,17 +148,17 @@
     }
 
     async function doLogout() {
-        await invoke("logout");
+        await invoke("logout", { account: selected });
         activeView = "login";
         userInfo = null;
     }
 
     async function openFolder() {
-        await invoke("open_mount_folder");
+        await invoke("open_mount_folder", { account: selected });
     }
 
     async function dismiss(id: number) {
-        await invoke("dismiss_notification", { id });
+        await invoke("dismiss_notification", { account: selected, id });
         notifications = notifications.filter(n => n.notification_id !== id);
     }
 
@@ -153,7 +169,11 @@
     interface ConfigStatus { needs_login: boolean; server_url: string | null; }
 
     async function loadInfo() {
-        const status = await invoke<ConfigStatus>("get_config_status");
+        // A switch while this runs must not let the old account's answers land on the new one.
+        const account = selected;
+        const stale = () => account !== selected;
+        const status = await invoke<ConfigStatus>("get_config_status", { account });
+        if (stale()) return;
         if (status.needs_login) {
             needsLogin = true;
             configServerUrl = status.server_url ?? "";
@@ -165,51 +185,103 @@
         // retry below keys off `userInfo === null` to re-poll while the daemon
         // is still starting. The cached avatar is held separately (cachedAvatar)
         // so it can render immediately without suppressing that retry.
-        const fetched = await invoke<UserInfo | null>("get_user_info");
+        const fetched = await invoke<UserInfo | null>("get_user_info", { account });
+        if (stale()) return;
         if (fetched?.avatar_url) {
-            try { localStorage.setItem("ncrs.avatar", fetched.avatar_url); } catch (e) { /* ignore */ }
+            try { localStorage.setItem(avatarKey(account), fetched.avatar_url); } catch (e) { /* ignore */ }
             cachedAvatar = fetched.avatar_url;
             avatarError = false;
         }
         userInfo = fetched;
-        syncState = await invoke<string>("get_sync_state");
-        notifications = await invoke<NcNotification[]>("get_notifications");
-        errors = await invoke<SyncError[]>("get_errors");
-        transfers = await invoke<TransferProgress[]>("get_transfers");
-        conflicts = await invoke<ConflictRecord[]>("get_conflicts");
-        invoke<StorageStats>("get_storage_stats").then(s => { storage = s; }).catch(() => {});
-        invoke<{ color: string; color_text: string } | null>("get_nc_theme").then(theme => {
-            if (theme) {
+        const st = await invoke<string>("get_sync_state", { account });
+        const notifs = await invoke<NcNotification[]>("get_notifications", { account });
+        const errs = await invoke<SyncError[]>("get_errors", { account });
+        const trans = await invoke<TransferProgress[]>("get_transfers", { account });
+        const confs = await invoke<ConflictRecord[]>("get_conflicts", { account });
+        if (stale()) return;
+        syncState = st;
+        accountStates[account] = st;
+        notifications = notifs;
+        errors = errs;
+        transfers = trans;
+        conflicts = confs;
+        invoke<StorageStats>("get_storage_stats", { account }).then(s => { if (!stale()) storage = s; }).catch(() => {});
+        invoke<{ color: string; color_text: string } | null>("get_nc_theme", { account }).then(theme => {
+            if (theme && !stale()) {
                 document.documentElement.style.setProperty("--nc-accent", theme.color);
                 // Cached so the inline script in app.html can apply it before
-                // first paint next time, instead of flashing the default accent.
-                try { localStorage.setItem("ncrs.accent", theme.color); } catch (e) { /* ignore */ }
+                // first paint next time, instead of flashing the default accent. Only
+                // the primary's: that is the account shown first on every start.
+                if (account === PRIMARY) {
+                    try { localStorage.setItem("ncrs.accent", theme.color); } catch (e) { /* ignore */ }
+                }
             }
         }).catch(() => {});
     }
 
+    /** Shows another account: its own notifications, issues, search, settings. */
+    async function selectAccount(id: string) {
+        if (id === selected && userInfo !== null) { activeView = needsLogin ? "login" : (activeView === "add-account" ? "notifications" : activeView); return; }
+        selected = id;
+        try { localStorage.setItem("ncrs.account", id); } catch (e) { /* ignore */ }
+        // Reset everything per-account, so nothing of the previous one shows meanwhile.
+        userInfo = null;
+        avatarError = false;
+        cachedAvatar = readCachedAvatar(id);
+        syncState = accountStates[id] ?? "idle";
+        notifications = [];
+        errors = [];
+        transfers = [];
+        conflicts = [];
+        pendingMutations = 0;
+        storage = { kept_bytes: 0, cached_bytes: 0, remote_used: 0, remote_total: 0 };
+        needsLogin = false;
+        activeView = "notifications";
+        await loadInfo();
+    }
+
+    async function refreshAccounts() {
+        const list = await invoke<AccountView[]>("list_accounts");
+        applyAccounts(list);
+    }
+
+    function applyAccounts(list: AccountView[]) {
+        accounts = list;
+        for (const a of list) accountStates[a.id] = a.state;
+        // The selected account was removed (here or behind our back): fall back to the primary.
+        if (!list.some(a => a.id === selected)) selectAccount(pickAccount(list, null));
+    }
+
+    async function startAccount(id: string) { await invoke("start_account", { account: id }); }
+    async function stopAccount(id: string) { await invoke("stop_account", { account: id }); }
+    async function restartAccount(id: string) { await invoke("restart_account", { account: id }); }
+    async function removeAccount(id: string, deleteCache: boolean) {
+        await invoke("remove_account", { account: id, deleteCache });
+        await refreshAccounts();
+    }
+
     async function clearErrors() {
-        await invoke("clear_errors");
+        await invoke("clear_errors", { account: selected });
         errors = [];
     }
 
     async function dismissError(timestampMs: number) {
-        await invoke("dismiss_error", { timestampMs });
+        await invoke("dismiss_error", { account: selected, timestampMs });
         errors = errors.filter(e => e.timestamp_ms !== timestampMs);
     }
 
     async function resolveConflict(id: number) {
-        await invoke("resolve_conflict", { id });
+        await invoke("resolve_conflict", { account: selected, id });
         conflicts = conflicts.filter(c => c.id !== id);
     }
 
     async function clearConflicts() {
-        await invoke("clear_conflicts");
+        await invoke("clear_conflicts", { account: selected });
         conflicts = [];
     }
 
     async function handleRemount() {
-        await invoke("remount");
+        await invoke("remount", { account: selected });
     }
 
     async function handleLogout() {
@@ -223,41 +295,62 @@
         // confirms registration. This prevents the race where the first notification-poll
         // event fires before our listener is set up and loadInfo()'s get_notifications
         // call races against an in-flight HTTP fetch.
-        const unlistenSync = listen<string>("sync-state-changed", (e) => {
-            syncState = e.payload;
+        // Per-account events arrive as { account, payload }. Only the selected account's
+        // feed the views; every account's state feeds its dot in the switcher.
+        const unlistenSync = listen<AccountEvent<string>>("sync-state-changed", (e) => {
+            accountStates[e.payload.account] = e.payload.payload;
+            if (e.payload.account === selected) syncState = e.payload.payload;
         });
 
-        const unlistenNotifs = listen<NcNotification[]>("notifications-updated", (e) => {
-            notifications = e.payload;
+        const unlistenNotifs = listen<AccountEvent<NcNotification[]>>("notifications-updated", (e) => {
+            if (e.payload.account === selected) notifications = e.payload.payload;
         });
 
-        const unlistenErrors = listen<SyncError[]>("sync-errors-updated", (e) => {
-            errors = e.payload;
+        const unlistenErrors = listen<AccountEvent<SyncError[]>>("sync-errors-updated", (e) => {
+            if (e.payload.account === selected) errors = e.payload.payload;
         });
 
-        const unlistenTransfers = listen<TransferProgress[]>("transfers-updated", (e) => {
-            transfers = e.payload;
+        const unlistenTransfers = listen<AccountEvent<TransferProgress[]>>("transfers-updated", (e) => {
+            if (e.payload.account === selected) transfers = e.payload.payload;
         });
 
-        const unlistenJournal = listen<number>("journal-updated", (e) => {
-            pendingMutations = e.payload;
+        const unlistenJournal = listen<AccountEvent<number>>("journal-updated", (e) => {
+            if (e.payload.account === selected) pendingMutations = e.payload.payload;
         });
 
-        const unlistenConflicts = listen<ConflictRecord[]>("conflicts-updated", (e) => {
-            conflicts = e.payload;
+        const unlistenConflicts = listen<AccountEvent<ConflictRecord[]>>("conflicts-updated", (e) => {
+            if (e.payload.account === selected) conflicts = e.payload.payload;
         });
 
-        const unlistenPluginNav = listen<string>("navigate-plugin", (e) => {
+        // Plugins (Passwords, …) are per-user and belong to the primary account: a tray
+        // item that opens one shows the primary.
+        const unlistenPluginNav = listen<string>("navigate-plugin", async (e) => {
+            if (selected !== PRIMARY) await selectAccount(PRIMARY);
             activeView = `plugin:${e.payload}`;
         });
 
-        const unlistenLoginComplete = listen<{ server: string; login_name: string }>("login-complete", () => {
-            needsLogin = false;
-            activeView = "notifications";
-            loadInfo();
+        const unlistenAccounts = listen<AccountView[]>("accounts-changed", (e) => {
+            applyAccounts(e.payload);
         });
 
-        const unlistenAuthCleared = listen("auth-cleared", () => {
+        const unlistenLoginComplete = listen<AccountEvent<{ account: string }>>("login-complete", async (e) => {
+            const id = e.payload.account;
+            // A newly added account becomes the one on screen; a re-login refreshes the current.
+            if (activeView === "add-account" || id === selected) {
+                await refreshAccounts();
+                if (id !== selected || activeView === "add-account") {
+                    activeView = "notifications";
+                    await selectAccount(id);
+                } else {
+                    needsLogin = false;
+                    activeView = "notifications";
+                    await loadInfo();
+                }
+            }
+        });
+
+        const unlistenAuthCleared = listen<AccountEvent<null>>("auth-cleared", (e) => {
+            if (e.payload.account !== selected) return;
             userInfo = null;
             loadInfo();
         });
@@ -266,18 +359,32 @@
         // (e.g. user clicked the tray icon within the first second of launch),
         // get_user_info and get_nc_theme return null. Retry loadInfo() once the
         // daemon signals it is ready.
-        const unlistenMountReady = listen("mount-ready", () => {
-            if (userInfo === null && !needsLogin) loadInfo();
+        const unlistenMountReady = listen<AccountEvent<null>>("mount-ready", (e) => {
+            if (e.payload.account === selected && userInfo === null && !needsLogin) loadInfo();
         });
 
         Promise.all([
             unlistenSync, unlistenNotifs, unlistenErrors, unlistenTransfers,
-            unlistenJournal, unlistenConflicts, unlistenPluginNav,
+            unlistenJournal, unlistenConflicts, unlistenPluginNav, unlistenAccounts,
             unlistenLoginComplete, unlistenAuthCleared, unlistenMountReady,
-        ]).then(() => loadInfo());
+        ]).then(async () => {
+            try {
+                const list = await invoke<AccountView[]>("list_accounts");
+                accounts = list;
+                for (const a of list) accountStates[a.id] = a.state;
+                // The remembered account may be gone since last time.
+                const pick = pickAccount(list, selected);
+                if (pick !== selected) {
+                    selected = pick;
+                    cachedAvatar = readCachedAvatar(pick);
+                }
+            } catch (e) { /* older backend: single account */ }
+            loadInfo();
+        });
 
         const storageInterval = setInterval(() => {
-            invoke<StorageStats>("get_storage_stats").then(s => { storage = s; }).catch(() => {});
+            const account = selected;
+            invoke<StorageStats>("get_storage_stats", { account }).then(s => { if (account === selected) storage = s; }).catch(() => {});
         }, 30_000);
 
         const clickOutListener = (event: PointerEvent) => {
@@ -299,6 +406,7 @@
             unlistenJournal.then(f => f());
             unlistenConflicts.then(f => f());
             unlistenPluginNav.then(f => f());
+            unlistenAccounts.then(f => f());
             unlistenLoginComplete.then(f => f());
             unlistenAuthCleared.then(f => f());
             unlistenMountReady.then(f => f());
@@ -352,6 +460,12 @@
                         <li><button onclick={doLogout}>
                             <Icon class="w-4 h-4 mr-2" path={mdiLogout} /> Log out
                         </button></li>
+                        {#if !multi}
+                            <!-- With one account the switcher stays hidden; this is the way to add another. -->
+                            <li><button onclick={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}>
+                                <Icon class="w-4 h-4 mr-2" path={mdiPlus} /> Add account…
+                            </button></li>
+                        {/if}
                     </ul>
                 </div>
                 {#if userInfo?.server_url}
@@ -364,6 +478,8 @@
 
             <!-- Toolbar -->
             <div class="nc-toolbar">
+                <!-- Plugins are per-user (one set of credentials): primary account only. -->
+                {#if isPrimary}
                 <button
                     class="nc-icon-btn"
                     class:nc-active={activeView === "plugins" || activeView.startsWith("plugin:")}
@@ -372,6 +488,7 @@
                 >
                     <Icon class="nc-icon" path={mdiAppsBox} />
                 </button>
+                {/if}
                 <button
                     class="nc-icon-btn"
                     class:nc-active={activeView === "search"}
@@ -423,22 +540,47 @@
             </button>
         </header>
 
+        <!-- ── Account switcher (only with more than one account) ──────── -->
+        {#if multi}
+            <AccountSwitcher
+                {accounts}
+                {selected}
+                states={accountStates}
+                onselect={selectAccount}
+                onadd={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}
+                onstart={startAccount}
+                onstop={stopAccount}
+                onrestart={restartAccount}
+                onremove={removeAccount}
+            />
+        {/if}
+
         <!-- ── Sync status strip ────────────────────────────────────────── -->
         <SyncProgressView {syncState} {transfers} {storage} onremount={handleRemount} onlogout={handleLogout} onsettings={() => { activeView = "settings"; }} />
 
         <!-- ── Content ─────────────────────────────────────────────────── -->
         <div class="nc-content">
-            {#if activeView === "login"}
-                <LoginView initialServerUrl={configServerUrl} />
+            {#if activeView === "add-account"}
+                <LoginView addMode onback={() => { activeView = needsLogin ? "login" : "notifications"; }} />
+
+            {:else if activeView === "login"}
+                {#key selected}
+                    <LoginView account={selected} initialServerUrl={configServerUrl} />
+                {/key}
 
             {:else if activeView === "settings"}
-                <SettingsView />
+                {#key selected}
+                    <SettingsView account={selected} />
+                {/key}
 
             {:else if activeView === "search"}
-                <SearchView
-                    class="flex flex-col flex-grow overflow-hidden"
-                    onclose={() => { activeView = "notifications"; }}
-                />
+                {#key selected}
+                    <SearchView
+                        class="flex flex-col flex-grow overflow-hidden"
+                        account={selected}
+                        onclose={() => { activeView = "notifications"; }}
+                    />
+                {/key}
 
             {:else if activeView === "issues"}
                 <IssuesView {errors} {conflicts} {pendingMutations} onclear={clearErrors} onclearconflicts={clearConflicts} ondismissone={dismissError} onresolve={resolveConflict} />
