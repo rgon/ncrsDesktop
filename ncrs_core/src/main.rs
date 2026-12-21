@@ -28,6 +28,11 @@ struct Cli {
     #[arg(long)]
     offline: bool,
 
+    /// Run as this secondary account: config ~/.config/ncrs/accounts/<ID>.yaml, IPC
+    /// socket ncrs-<ID>.sock. Default: the primary account (env NCRS_ACCOUNT also works)
+    #[arg(long, value_name = "ID")]
+    account: Option<String>,
+
     /// Path to config file (default: ~/.config/ncrs/config.yaml)
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -79,6 +84,12 @@ fn main() {
     // The GUI spawns the daemon without RUST_LOG; bare env_logger::init() would then log nothing.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
+
+    // Before anything asks for a config or socket path.
+    if let Err(e) = ncrs_core::account::init(cli.account.as_deref()) {
+        eprintln!("ncrs: {}", e);
+        std::process::exit(2);
+    }
 
     if cli.print_default_config {
         print!("{}", ncrs_core::config::DEFAULT_CONFIG);

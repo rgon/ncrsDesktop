@@ -1,3 +1,4 @@
+pub mod account;
 mod app_locks;
 pub mod asset_url;
 pub mod auth;
@@ -10868,6 +10869,9 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
     // Must run before anything that touches shared resources (the IPC socket,
     // cache dirs, journal): a refused second instance must leave the running
     // daemon's state untouched.
+    // Two accounts must never share a mount point or a cache directory: refuse
+    // before anything is created, mounted or written.
+    account::ensure_isolated(&account::current(), &options.mount_point, &options.url)?;
     let cache_dir = ncrs_cache_dir(&options.url);
     // Daemon-restart survival: a previous daemon's live FUSE connection (left by
     // our own re-exec or systemd's fd store) is taken over instead
