@@ -7,6 +7,8 @@
 #   scripts/remote-build.sh sh 'cargo build --release -p ncrs_core --bin ncrs'
 #   scripts/remote-build.sh fetch release/ncrs ./out/ncrs          # copy a file out of the target dir
 #   scripts/remote-build.sh e2e                                    # release build + Docker e2e suite on the host
+#   scripts/remote-build.sh host 'scripts/e2e-systemd.sh'          # sync, then run a shell command on the host itself,
+#                                                                  # in the synced checkout; $NCRS_TARGET is the cargo target dir
 #   scripts/remote-build.sh clean                                  # free the host's disk
 #
 # The tree this script lives in is rsynced to $NCRS_BUILD_ROOT/src/<slot> on the
@@ -73,6 +75,8 @@ case "$mode" in
     image)  "${SSH[@]}" "docker rmi $IMAGE 2>/dev/null || true"; ensure_image ;;
     fetch)  [ $# -eq 2 ] || die "fetch <path under the target dir, e.g. release/ncrs> <local dest>"
             mkdir -p "$(dirname "$2")"; rsync -az "$HOST:$ROOT/target/$1" "$2" ;;
+    host)   sync_src
+            "${SSH[@]}" "cd \$HOME/$ROOT/src/$SLOT && NCRS_TARGET=\$HOME/$ROOT/target sh -c $(printf '%q' "$*")" ;;
     e2e)    ensure_image; sync_src
             run_in "$IMAGE" cargo build --release -p ncrs_core -p ncrs_passthrough --bin ncrs --bin ncrs-passthrough
             # The e2e image takes the binaries out of a .deb (see .claude/skills/verify). A
