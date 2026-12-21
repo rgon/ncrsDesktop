@@ -1,0 +1,12 @@
+# The second e2e WebDAV front (docker/e2e/ncrs/chunkdav.py) on 127.0.0.1:8091, in
+# front of the second rclone container ("webdav2" on the test network): the
+# backend of the secondary account in the two-instance test (test-accounts.sh).
+[Unit]
+Description=chunkdav e2e WebDAV front for the secondary account
+
+[Service]
+ExecStart=/usr/bin/python3 /e2e/chunkdav.py 8091 webdav2 /var/log/chunkdav2.log
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
