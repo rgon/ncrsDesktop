@@ -72,6 +72,8 @@ install -Dm755 "$BIN_DIR/ncrs-ctl"                                       "$DEST/
 # set-uid: the capability comes from the file, the daemon spawns it.
 install -Dm755 "$BIN_DIR/ncrs-passthrough"                               "$DEST/usr/libexec/ncrs/ncrs-passthrough"
 install -Dm644 packaging/ncrs.service                                    "$DEST/usr/lib/systemd/user/ncrs.service"
+# Template for secondary accounts (ncrs@<id>.service); nothing enables an instance.
+install -Dm644 packaging/ncrs@.service                                   "$DEST/usr/lib/systemd/user/ncrs@.service"
 install -Dm644 packaging/05-ncrs-quic.conf                               "$DEST/usr/lib/sysctl.d/05-ncrs-quic.conf"
 install -Dm644 packaging/es.rgon.ncrs.Open.desktop                        "$DEST/usr/share/applications/es.rgon.ncrs.Open.desktop"
 install -Dm644 shell_integration/file-managers/nautilus/syncstate.py      "$DEST/usr/share/nautilus-python/extensions/ncrs-syncstate.py"

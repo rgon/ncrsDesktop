@@ -141,6 +141,7 @@ REQUIRED=(
     /usr/bin/ncrs-search-provider
     /usr/bin/cr3-thumbnailer
     /usr/lib/systemd/user/ncrs.service
+    /usr/lib/systemd/user/ncrs@.service
     /usr/lib/sysctl.d/05-ncrs-quic.conf
     /usr/share/applications/es.rgon.ncrs.Open.desktop
     /usr/share/applications/es.rgon.ncrs.SearchProvider.desktop
@@ -266,6 +267,9 @@ if $CONTAINER; then
                 echo 'FAIL: example config missing from the package'; exit 1
             fi
             test ! -e /etc/systemd/user/default.target.wants/ncrs.service || { echo 'FAIL: ncrs.service globally enabled'; exit 1; }
+            test -f /usr/lib/systemd/user/ncrs@.service || { echo 'FAIL: ncrs@.service template missing'; exit 1; }
+            grep -q '^ExecStart=/usr/bin/ncrs --account %i\$' /usr/lib/systemd/user/ncrs@.service || { echo 'FAIL: ncrs@.service does not run ncrs --account %i'; exit 1; }
+            ls /etc/systemd/user/*.wants/ncrs@*.service >/dev/null 2>&1 && { echo 'FAIL: an ncrs@ instance is globally enabled'; exit 1; }
             /usr/bin/ncrs --print-default-config | grep -q 'ncRS Desktop configuration' || { echo 'FAIL: ncrs --print-default-config'; exit 1; }
             # rpm applied the %caps itself; rpm -V would flag a missing one.
             rpm -V ncrs 2>/dev/null | grep -E ' /usr/(libexec/ncrs/ncrs-passthrough|bin/ncrs)$' | grep -q '^........P' && { echo 'FAIL: file capabilities do not match the package'; exit 1; }

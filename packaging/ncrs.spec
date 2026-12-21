@@ -172,6 +172,7 @@ packaging/install-tree.sh $install_args
 %{_bindir}/ncrs-search-provider
 %{_bindir}/cr3-thumbnailer
 %{_userunitdir}/ncrs.service
+%{_userunitdir}/ncrs@.service
 # rpmlint flags this as hardcoded-library-path, but /usr/lib/sysctl.d is the
 # correct systemd drop-in location (it is not a library directory).
 %{_prefix}/lib/sysctl.d/05-ncrs-quic.conf
@@ -287,6 +288,13 @@ reload_dolphin
 if [ "$1" -eq 0 ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running --quiet 2>/dev/null; then
         systemctl --global disable ncrs.service || true
+        # Secondary accounts: no scriptlet enables an ncrs@<id>.service
+        # instance, but an admin may have; a glob cannot be handed to
+        # `disable`, so name each instance by its enablement symlink.
+        for link in /etc/systemd/user/*.wants/ncrs@*.service; do
+            [ -L "$link" ] || continue
+            systemctl --global disable "${link##*/}" || true
+        done
     fi
 fi
 
