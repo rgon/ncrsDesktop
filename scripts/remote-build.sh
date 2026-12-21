@@ -81,7 +81,7 @@ case "$mode" in
             run_in "$IMAGE" cargo build --release -p ncrs_core -p ncrs_passthrough --bin ncrs --bin ncrs-passthrough
             # The e2e image takes the binaries out of a .deb (see .claude/skills/verify). A
             # per-slot compose project keeps parallel runs, and a wedged one, apart.
-            "${SSH[@]}" "set -e; cd \$HOME/$ROOT/src/$SLOT; d=\$(mktemp -d); \
+            "${SSH[@]}" "set -e; export E2E_ONLY=$(printf %q "${E2E_ONLY:-}"); cd \$HOME/$ROOT/src/$SLOT; d=\$(mktemp -d); \
                 mkdir -p \$d/pkg/usr/bin \$d/pkg/usr/libexec/ncrs \$d/pkg/DEBIAN; \
                 cp \$HOME/$ROOT/target/release/ncrs \$d/pkg/usr/bin/ncrs; \
                 cp \$HOME/$ROOT/target/release/ncrs-passthrough \$d/pkg/usr/libexec/ncrs/ncrs-passthrough; \
