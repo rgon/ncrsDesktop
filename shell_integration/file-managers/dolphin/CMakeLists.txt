@@ -43,8 +43,8 @@ find_package(${KF} ${KF_MIN_VERSION} REQUIRED COMPONENTS CoreAddons KIO)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Client + status table, shared by the plugin and the tests.
-add_library(ncrsclient_static STATIC src/ncrsclient.cpp src/ncrsemblems.cpp)
+# Client, account router + status table, shared by the plugin and the tests.
+add_library(ncrsclient_static STATIC src/ncrsclient.cpp src/ncrsaccounts.cpp src/ncrsemblems.cpp)
 set_target_properties(ncrsclient_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ncrsclient_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ncrsclient_static PUBLIC ${QT}::Core ${QT}::Network)

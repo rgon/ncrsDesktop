@@ -3,7 +3,7 @@
 
 #include <KOverlayIconPlugin>
 
-class NcrsClient;
+class NcrsAccounts;
 struct NcrsEntry;
 
 // Sync-status emblems for files under the ncrs mount.
@@ -17,15 +17,16 @@ class NcrsOverlayPlugin : public KOverlayIconPlugin
     Q_PLUGIN_METADATA(IID "es.rgon.ncrs.KOverlayIconPlugin" FILE "ncrsoverlayplugin.json")
 public:
     explicit NcrsOverlayPlugin(QObject *parent = nullptr);
-    // For tests: use `client` instead of the process-wide one.
-    explicit NcrsOverlayPlugin(NcrsClient *client, QObject *parent = nullptr);
+    // For tests: use `accounts` instead of the process-wide router.
+    explicit NcrsOverlayPlugin(NcrsAccounts *accounts, QObject *parent = nullptr);
 
-    // Answers from the cache only; a miss returns nothing now and the emblems
-    // arrive later through overlaysChanged().
+    // Answers from the cache of the account whose mount contains the item
+    // (primary or secondary), and only from the cache; a miss returns nothing
+    // now and the emblems arrive later through overlaysChanged().
     QStringList getOverlays(const QUrl &item) override;
 
 private:
     void onEntryChanged(const QString &path, const NcrsEntry &before, const NcrsEntry &after);
 
-    NcrsClient *m_client;
+    NcrsAccounts *m_accounts;
 };

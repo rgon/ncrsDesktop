@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "fakencrsserver.h"
 
-FakeNcrsServer::FakeNcrsServer(const QString &mountPoint, QObject *parent)
+FakeNcrsServer::FakeNcrsServer(const QString &mountPoint, const QString &accountId, QObject *parent)
     : QObject(parent)
     , m_mount(mountPoint)
     , m_helloReply(QStringLiteral("OK\t3\t0.0.0-test\t%1\tdetaildir,events,watch,weburl,keep,evict").arg(mountPoint))
 {
+    if (!accountId.isEmpty())
+        m_helloReply += QStringLiteral(",accounts\t") + accountId;
     connect(&m_server, &QLocalServer::newConnection, this, &FakeNcrsServer::onNewConnection);
 }
 
@@ -93,6 +95,8 @@ void FakeNcrsServer::onReadyRead(QLocalSocket *sock)
         commands << line;
         QString reply;
         if (line.startsWith(QLatin1String("HELLO "))) {
+            if (m_muteHello)
+                continue;
             reply = m_helloReply;
         } else if (line.startsWith(QLatin1String("DETAILDIR "))) {
             reply = m_dirReplies.value(line.mid(10));

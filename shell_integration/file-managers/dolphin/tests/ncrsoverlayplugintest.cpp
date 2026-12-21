@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "fakencrsserver.h"
+#include "ncrsaccounts.h"
 #include "ncrsclient.h"
 #include "ncrsoverlayplugin.h"
 
+#include <QDir>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -20,30 +22,35 @@ class NcrsOverlayPluginTest : public QObject
 private:
     QTemporaryDir m_tmp;
 
-    NcrsClient::Options options() const
+    // Each test gets its own socket directory holding the primary's `ncrs.sock`.
+    NcrsAccounts::Options options() const
     {
-        NcrsClient::Options o;
-        o.socketPath = m_tmp.filePath(QStringLiteral("ncrs-%1.sock").arg(QLatin1String(QTest::currentTestFunction())));
-        o.clientId = QStringLiteral("dolphin-test");
-        o.minBackoffMs = 20;
-        o.maxBackoffMs = 80;
-        o.refetchDelayMs = 10;
+        const QString dir = m_tmp.filePath(QLatin1String(QTest::currentTestFunction()));
+        QDir().mkpath(dir);
+        NcrsAccounts::Options o;
+        o.socketDir = dir;
+        o.rescanMinMs = 20;
+        o.client.clientId = QStringLiteral("dolphin-test");
+        o.client.minBackoffMs = 20;
+        o.client.maxBackoffMs = 80;
+        o.client.refetchDelayMs = 10;
         return o;
     }
+    static QString primarySocket(const NcrsAccounts::Options &o) { return o.socketDir + QStringLiteral("/ncrs.sock"); }
 
 private Q_SLOTS:
     void missReturnsEmptyThenEmitsOverlays()
     {
-        const NcrsClient::Options opt = options();
+        const NcrsAccounts::Options opt = options();
         FakeNcrsServer server(kMount);
-        QVERIFY(server.listen(opt.socketPath));
+        QVERIFY(server.listen(primarySocket(opt)));
         server.setDir(kDir, {
                                 {QStringLiteral("kept.jpg"), QStringLiteral("kept"), {}},
                                 {QStringLiteral("shared.jpg"), QStringLiteral("cached"), QStringLiteral("Shared by you")},
                                 {QStringLiteral("online.jpg"), QStringLiteral("remote"), {}},
                             });
-        NcrsClient client(opt);
-        NcrsOverlayPlugin plugin(&client);
+        NcrsAccounts accounts(opt);
+        NcrsOverlayPlugin plugin(&accounts);
         QSignalSpy spy(&plugin, &KOverlayIconPlugin::overlaysChanged);
 
         const QUrl kept = QUrl::fromLocalFile(kDir + QStringLiteral("/kept.jpg"));
@@ -67,15 +74,15 @@ private Q_SLOTS:
 
     void watchRecordRepaintsItem()
     {
-        const NcrsClient::Options opt = options();
+        const NcrsAccounts::Options opt = options();
         FakeNcrsServer server(kMount);
-        QVERIFY(server.listen(opt.socketPath));
+        QVERIFY(server.listen(primarySocket(opt)));
         server.setDir(kDir, {{QStringLiteral("a.raw"), QStringLiteral("remote"), {}}});
-        NcrsClient client(opt);
-        NcrsOverlayPlugin plugin(&client);
-        QSignalSpy fetched(&client, &NcrsClient::directoryFetched);
+        NcrsAccounts accounts(opt);
+        NcrsOverlayPlugin plugin(&accounts);
         const QUrl url = QUrl::fromLocalFile(kDir + QStringLiteral("/a.raw"));
         plugin.getOverlays(url);
+        QSignalSpy fetched(accounts.client(QStringLiteral("default")), &NcrsClient::directoryFetched);
         QVERIFY(fetched.wait(2000));
         QTRY_VERIFY_WITH_TIMEOUT(server.watcherCount() == 1, 2000);
 
@@ -102,14 +109,14 @@ private Q_SLOTS:
 
     void resyncRepaintsItems()
     {
-        const NcrsClient::Options opt = options();
+        const NcrsAccounts::Options opt = options();
         FakeNcrsServer server(kMount);
-        QVERIFY(server.listen(opt.socketPath));
+        QVERIFY(server.listen(primarySocket(opt)));
         server.setDir(kDir, {{QStringLiteral("a"), QStringLiteral("remote"), {}}});
-        NcrsClient client(opt);
-        NcrsOverlayPlugin plugin(&client);
-        QSignalSpy fetched(&client, &NcrsClient::directoryFetched);
+        NcrsAccounts accounts(opt);
+        NcrsOverlayPlugin plugin(&accounts);
         plugin.getOverlays(QUrl::fromLocalFile(kDir + QStringLiteral("/a")));
+        QSignalSpy fetched(accounts.client(QStringLiteral("default")), &NcrsClient::directoryFetched);
         QVERIFY(fetched.wait(2000));
         QTRY_VERIFY_WITH_TIMEOUT(server.watcherCount() == 1, 2000);
 
@@ -118,6 +125,44 @@ private Q_SLOTS:
         server.pushEvents({QStringLiteral("RESYNC")});
         QVERIFY(spy.wait(2000));
         QCOMPARE(spy.last().at(1).toStringList(), QStringList{QStringLiteral("vcs-update-required")});
+    }
+
+    void overlaysComeFromTheAccountOwningTheItem()
+    {
+        const NcrsAccounts::Options opt = options();
+        const QString workMount = QStringLiteral("/home/u/Work");
+        const QString workDir = workMount + QStringLiteral("/Plans");
+        FakeNcrsServer primary(kMount, QStringLiteral("default"));
+        FakeNcrsServer work(workMount, QStringLiteral("work"));
+        QVERIFY(primary.listen(primarySocket(opt)));
+        QVERIFY(work.listen(opt.socketDir + QStringLiteral("/ncrs-work.sock")));
+        primary.setDir(kDir, {{QStringLiteral("a.jpg"), QStringLiteral("kept"), {}}});
+        work.setDir(workDir, {{QStringLiteral("a.jpg"), QStringLiteral("pending"), QStringLiteral("Shared with you")}});
+
+        NcrsAccounts accounts(opt);
+        NcrsOverlayPlugin plugin(&accounts);
+        QSignalSpy spy(&plugin, &KOverlayIconPlugin::overlaysChanged);
+        const QUrl mine = QUrl::fromLocalFile(kDir + QStringLiteral("/a.jpg"));
+        const QUrl theirs = QUrl::fromLocalFile(workDir + QStringLiteral("/a.jpg"));
+        QVERIFY(plugin.getOverlays(mine).isEmpty());
+        QVERIFY(plugin.getOverlays(theirs).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 2, 3000);
+
+        QCOMPARE(plugin.getOverlays(mine), QStringList{QStringLiteral("emblem-checked")});
+        QCOMPARE(plugin.getOverlays(theirs),
+                 (QStringList{QStringLiteral("vcs-update-required"), QStringLiteral("emblem-shared")}));
+        // Each daemon was asked only about its own directory.
+        QCOMPARE(primary.commands.filter(QStringLiteral("DETAILDIR ")), QStringList{QStringLiteral("DETAILDIR ") + kDir});
+        QCOMPARE(work.commands.filter(QStringLiteral("DETAILDIR ")), QStringList{QStringLiteral("DETAILDIR ") + workDir});
+
+        // A change feed record from the secondary repaints its item only.
+        QTRY_VERIFY_WITH_TIMEOUT(work.watcherCount() == 1, 2000);
+        spy.clear();
+        work.setDir(workDir, {{QStringLiteral("a.jpg"), QStringLiteral("kept"), {}}});
+        work.pushEvents({QStringLiteral("S:") + theirs.toLocalFile()});
+        QVERIFY(spy.wait(2000));
+        QCOMPARE(spy.last().at(0).toUrl(), theirs);
+        QCOMPARE(spy.last().at(1).toStringList(), QStringList{QStringLiteral("emblem-checked")});
     }
 };
 

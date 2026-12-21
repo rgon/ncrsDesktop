@@ -12,6 +12,10 @@ ecm_add_test(ncrsclienttest.cpp
 
 # The plugin class is compiled straight into the test so it can be handed a
 # client wired to the fake server.
+ecm_add_test(ncrsaccountstest.cpp
+    TEST_NAME ncrsaccountstest
+    LINK_LIBRARIES ncrsclient_static fakencrsserver ${QT}::Test)
+
 ecm_add_test(ncrsoverlayplugintest.cpp ${PROJECT_SOURCE_DIR}/src/ncrsoverlayplugin.cpp
     TEST_NAME ncrsoverlayplugintest
     LINK_LIBRARIES ncrsclient_static fakencrsserver ${QT}::Test ${KIO_OVERLAY_LIB})
