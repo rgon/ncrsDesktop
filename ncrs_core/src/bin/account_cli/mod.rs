@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 use ncrs_core::account::{self, AccountId, AccountInfo};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The account the user asked for: the flag, else `$NCRS_ACCOUNT`. `None` means they
 /// did not name one (so a path may pick it). Pure, so tests need no environment.
@@ -35,25 +35,7 @@ pub fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Folds `.` and `..` away lexically. Used only to decide which account a path
-/// belongs to, so that `/mnt/other/../nc/x` is not mistaken for another mount.
-pub fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // `/..` is `/`; only a relative path keeps a leading `..`.
-                if !out.pop() && !out.has_root() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
+pub use ncrs_core::account::normalize;
 pub use ncrs_core::account::resolve_in;
 
 /// Which account's daemon to talk to, and where its socket is.
