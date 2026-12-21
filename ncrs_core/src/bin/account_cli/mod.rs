@@ -54,15 +54,7 @@ pub fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// The configured account whose mount point contains `path`; the deepest mount
-/// wins when mounts nest. Same rule as `account::resolve_for_path`, over a given
-/// list so it can be tested.
-pub fn resolve_in<'a>(path: &Path, accounts: &'a [AccountInfo]) -> Option<&'a AccountInfo> {
-    accounts
-        .iter()
-        .filter(|a| a.mount_point.as_deref().is_some_and(|m| !m.as_os_str().is_empty() && path.starts_with(m)))
-        .max_by_key(|a| a.mount_point.as_deref().map(|m| m.components().count()).unwrap_or(0))
-}
+pub use ncrs_core::account::resolve_in;
 
 /// Which account's daemon to talk to, and where its socket is.
 #[derive(Clone, Debug, PartialEq, Eq)]

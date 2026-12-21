@@ -461,7 +461,7 @@ pub(crate) fn removable_config_path_in(accounts_dir: &Path, id: &AccountId, path
 /// ncrs_core does not export its own (`ncrs_cache_dir` is private), so the scheme is
 /// repeated here; proposed core change: make it `pub`.
 pub fn cache_dir_for_url(cache_root: &Path, url: &str) -> Option<PathBuf> {
-    let key: String = url.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    let key = ncrs_core::url_to_dir_name(url);
     // An empty or all-dots key would make this the cache root itself (or its parent).
     if key.trim_matches('.').is_empty() {
         return None;

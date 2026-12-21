@@ -214,12 +214,13 @@ pub(crate) fn configured_in(config_dir: &Path, socket_dir: &Path) -> Vec<Account
 /// The account whose mount point contains `path` (the deepest one, should mounts nest).
 /// Lexical: no filesystem access under the mount, which must never be stat'ed for this.
 pub fn resolve_for_path(path: &Path) -> Option<AccountInfo> {
-    resolve_for_path_in(path, configured())
+    resolve_in(path, &configured()).cloned()
 }
 
-pub(crate) fn resolve_for_path_in(path: &Path, accounts: Vec<AccountInfo>) -> Option<AccountInfo> {
+/// [`resolve_for_path`] over a given list, for callers that already hold one (and tests).
+pub fn resolve_in<'a>(path: &Path, accounts: &'a [AccountInfo]) -> Option<&'a AccountInfo> {
     accounts
-        .into_iter()
+        .iter()
         .filter(|a| a.mount_point.as_deref().is_some_and(|m| !m.as_os_str().is_empty() && path.starts_with(m)))
         .max_by_key(|a| a.mount_point.as_deref().map(|m| m.components().count()).unwrap_or(0))
 }
@@ -373,7 +374,7 @@ mod tests {
     #[test]
     fn a_path_resolves_to_the_account_that_mounts_it() {
         let (_d, list) = setup();
-        let at = |p: &str| resolve_for_path_in(Path::new(p), list.clone()).map(|a| a.id.to_string());
+        let at = |p: &str| resolve_in(Path::new(p), &list).map(|a| a.id.to_string());
         assert_eq!(at("/home/u/Nextcloud/docs/a.txt").as_deref(), Some("default"));
         assert_eq!(at("/home/u/Nextcloud-work/x").as_deref(), Some("work"));
         // A sibling that merely shares a name prefix is not under the mount.
@@ -385,7 +386,7 @@ mod tests {
     fn the_deepest_mount_wins_when_mounts_nest() {
         let mut list = setup().1;
         list[1].mount_point = Some(PathBuf::from("/home/u/Nextcloud/work"));
-        let a = resolve_for_path_in(Path::new("/home/u/Nextcloud/work/f"), list).unwrap();
+        let a = resolve_in(Path::new("/home/u/Nextcloud/work/f"), &list).unwrap();
         assert_eq!(a.id.as_str(), "work");
     }
 

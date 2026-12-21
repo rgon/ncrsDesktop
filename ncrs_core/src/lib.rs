@@ -11945,7 +11945,9 @@ fn chrono_timestamp() -> String {
     format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", y, m + 1, remaining + 1, hours, mins, s)
 }
 
-fn url_to_dir_name(url: &str) -> String {
+/// The directory name a server URL's cache lives under (`<cache>/ncrs/<this>`). Public so
+/// that whatever deletes an account's cache (the GUI) computes exactly the daemon's key.
+pub fn url_to_dir_name(url: &str) -> String {
     url.chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
         .collect()
