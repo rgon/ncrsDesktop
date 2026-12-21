@@ -24,6 +24,21 @@ if [ "$code" != "207" ]; then
     exit 1
 fi
 
+# The second account's server (scenarios 38-42). Only waited for, never mounted here.
+if [ -n "${SECOND_HOST:-}" ]; then
+    code2=""
+    for _ in $(seq 1 60); do
+        code2="$(curl -s -o /dev/null -w '%{http_code}' -u "${SECOND_USER}:${SECOND_PASS}" \
+            -X PROPFIND -H 'Depth: 0' "http://${SECOND_HOST}/remote.php/dav/files/${SECOND_USER}/" || true)"
+        [ "$code2" = "207" ] && break
+        sleep 1
+    done
+    if [ "$code2" != "207" ]; then
+        echo "[e2e] FAIL: second WebDAV (${SECOND_HOST}) never became ready (last HTTP $code2)"
+        exit 1
+    fi
+fi
+
 mkdir -p "$MOUNT" "$HOME/.config/ncrs"
 cat > "$HOME/.config/ncrs/config.yaml" <<EOF
 # ncRS e2e config — plain WebDAV backend (not Nextcloud)

@@ -93,6 +93,20 @@ server_unblackhole() {
     echo "    (server reachable again)"
 }
 
+# E2E_ONLY=multi_account runs just the two-accounts group (scenarios 38-42), to iterate
+# on it without the ~15 minute suite. Unset (the default) runs everything.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "${E2E_ONLY:-}" ]; then
+    if [ "$E2E_ONLY" != multi_account ]; then
+        echo "E2E_ONLY=$E2E_ONLY: unknown group (only 'multi_account')"; exit 2
+    fi
+    . "$HERE/multi_account.sh"
+    echo
+    echo "e2e results: ${PASS} passed, ${FAIL} failed (E2E_ONLY=$E2E_ONLY)"
+    [ "$FAIL" -eq 0 ]
+    exit
+fi
+
 echo "→ 1. CREATE"
 C1="ncrs-e2e create $(date +%s%N)"
 printf '%s' "$C1" > "$MOUNT/create.txt"
@@ -2839,6 +2853,9 @@ fusermount3 -u "$AL_MOUNT" 2>/dev/null || umount "$AL_MOUNT" 2>/dev/null
 kill "$AL_DAEMON" "$AL_PID" 2>/dev/null
 wait "$AL_DAEMON" "$AL_PID" 2>/dev/null
 rm -f /tmp/applock.*
+
+# 38-42: two daemons side by side (primary + `ncrs --account second`).
+. "$HERE/multi_account.sh"
 
 echo
 echo "e2e results: ${PASS} passed, ${FAIL} failed"
