@@ -82,7 +82,7 @@ fn note_dir_status_fallback(context: &str, dir: &Path) {
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Capabilities advertised in the `HELLO` reply.
-pub const CAPABILITIES: &str = "detaildir,events,watch,search,thumbnail,weburl,keep,evict,integrations";
+pub const CAPABILITIES: &str = "detaildir,events,watch,search,thumbnail,weburl,keep,evict,integrations,accounts";
 
 /// Most records one `EVENTS` reply or `WATCH` line carries; the client asks
 /// again with the returned `next` to page through the rest.
@@ -274,8 +274,10 @@ pub struct StorageStats {
 
 pub type SharedStorageStats = Arc<Mutex<StorageStats>>;
 
+/// The IPC socket of the account this process acts for: `ncrs.sock` for the
+/// primary, `ncrs-<id>.sock` for a secondary (see [`crate::account`]).
 pub fn socket_path() -> PathBuf {
-    socket_dir().join("ncrs.sock")
+    crate::account::socket_path_for(&crate::account::current())
 }
 
 /// Directory holding the IPC socket.
@@ -1295,7 +1297,7 @@ fn handle_client_loop(
                         connected_at: std::time::Instant::now(),
                         connected_secs: 0,
                     });
-                    format!("OK\t{}\t{}\t{}\t{}", PROTOCOL_VERSION, env!("CARGO_PKG_VERSION"), mount_point.display(), CAPABILITIES)
+                    format!("OK\t{}\t{}\t{}\t{}\t{}", PROTOCOL_VERSION, env!("CARGO_PKG_VERSION"), mount_point.display(), CAPABILITIES, crate::account::current())
                 }
                 _ => "error: usage: HELLO <client-id> <protocol>".to_string(),
             }

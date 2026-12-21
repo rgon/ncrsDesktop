@@ -339,8 +339,10 @@ pub fn config_dir() -> PathBuf {
         .join("ncrs")
 }
 
+/// The config file of the account this process acts for (see [`crate::account`]):
+/// `config.yaml` for the primary, `accounts/<id>.yaml` for a secondary.
 pub fn config_path() -> PathBuf {
-    config_dir().join("config.yaml")
+    crate::account::config_path_for(&crate::account::current())
 }
 
 /// Writes `content` to `path` readable only by the owner.
