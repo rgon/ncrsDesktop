@@ -1,11 +1,40 @@
-/// Diagnostic tool: test the Nextcloud preview API for a given file path.
-/// Usage: probe_preview <fuse-path>
-/// Example: probe_preview "/home/rgon/ncrs/logoclc/marketing/Content by LOGO/2026/.../IMG_5980.jpeg"
+//! Diagnostic tool: test the Nextcloud preview API for a given file path.
+//! Usage: probe_preview [--account <id>] <fuse-path>
+//! Example: probe_preview "/home/rgon/ncrs/logoclc/marketing/Content by LOGO/2026/.../IMG_5980.jpeg"
+//!
+//! The account is the one whose mount point contains the path, unless --account
+//! (or $NCRS_ACCOUNT) names one.
+#[path = "account_cli/mod.rs"]
+mod account_cli;
+
+use clap::Parser;
 use std::path::{Path, PathBuf};
 
+#[derive(Parser)]
+#[command(name = "probe_preview", about = "Test the Nextcloud preview API for a file under a mount")]
+struct Cli {
+    /// Use this account's config instead of choosing by the path's mount point
+    #[arg(short = 'a', long, value_name = "ID")]
+    account: Option<String>,
+
+    /// Absolute path of a file under the account's mount point
+    path: PathBuf,
+}
+
 fn main() {
-    let path = std::env::args().nth(1).expect("Usage: probe_preview <fuse-absolute-path>");
-    let path = PathBuf::from(&path);
+    let cli = Cli::parse();
+    let path = cli.path;
+
+    // Pick the account before anything asks for a config path.
+    let explicit = account_cli::explicit_account_from_env(cli.account.as_deref()).unwrap_or_else(|e| {
+        eprintln!("probe_preview: {}", e);
+        std::process::exit(2);
+    });
+    let id = account_cli::route_path(explicit.as_ref(), &path, &ncrs_core::account::configured()).id;
+    if let Err(e) = account_cli::require_configured(&id).and_then(|_| ncrs_core::account::init(Some(id.as_str())).map(|_| ())) {
+        eprintln!("probe_preview: {}", e);
+        std::process::exit(2);
+    }
 
     let cfg_path = ncrs_core::config::config_path();
     let yaml = std::fs::read_to_string(&cfg_path).expect("read config");
@@ -128,7 +157,7 @@ fn main() {
     let stripped = strip_username_from_path(remote.to_str().unwrap(), creds.username());
     if stripped != remote.to_str().unwrap() {
         println!("\n--- Testing path-based preview API (username stripped: {}) ---", stripped);
-        probe_api(&client, &base, &creds, &stripped, None, mount, &remote);
+        probe_api(&client, &base, &creds, stripped, None, mount, &remote);
     }
 
     // ── Check the fail cache ──────────────────────────────────────────────────
@@ -182,8 +211,8 @@ fn probe_api(
     };
     let req = creds.apply(req);
 
-    if fileid.is_some() {
-        println!("GET {}/core/preview?fileId={}&...", base, fileid.unwrap());
+    if let Some(fid) = fileid {
+        println!("GET {}/core/preview?fileId={}&...", base, fid);
     } else {
         println!("GET {}/core/preview?file={}...", base, &remote_path[..remote_path.len().min(60)]);
     }
@@ -240,5 +269,22 @@ fn probe_api(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn the_account_flag_and_the_path_parse_in_either_order() {
+        for args in [&["-a", "work", "/m/f.jpg"][..], &["--account=work", "/m/f.jpg"], &["/m/f.jpg", "--account", "work"]] {
+            let cli = Cli::try_parse_from(std::iter::once("probe_preview").chain(args.iter().copied())).unwrap();
+            assert_eq!(cli.account.as_deref(), Some("work"), "{args:?}");
+            assert_eq!(cli.path, Path::new("/m/f.jpg"), "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["probe_preview", "/m/f.jpg"]).unwrap();
+        assert_eq!(cli.account, None);
+        assert!(Cli::try_parse_from(["probe_preview"]).is_err());
     }
 }
