@@ -277,7 +277,11 @@ if [ "$MA_READY" = 1 ]; then
     [ "$(b1_code five-xx.txt)" = 404 ] && ok "the 5xx file is on no other server" || no "the 5xx file reached the primary's server"
 
     # Server down: only the second account's port is rejected.
-    LOST1="$(ma_logs1 | grep -c 'CONNECTIVITY lost')"; LOST2="$(grep -c 'CONNECTIVITY lost' "$MA_NLOG")"
+    # A failed write flips the daemon offline before the monitor looks, so the monitor's own
+    # "CONNECTIVITY lost" line is not always logged; the write's "deferred — network" is.
+    DOWN_RE='CONNECTIVITY lost|deferred — network'
+    LOST1="$(ma_logs1 | grep -cE "$DOWN_RE")"; LOST2="$(grep -cE "$DOWN_RE" "$MA_NLOG")"
+    BACK2="$(grep -c 'CONNECTIVITY restored' "$MA_NLOG")"
     iptables -I OUTPUT -p tcp -d 127.0.0.1 --dport "$MA_PORT" -j REJECT --reject-with tcp-reset
     echo "    (second account's server unreachable: OUTPUT→127.0.0.1:${MA_PORT} rejected)"
     MA_O="written while down $(date +%s%N)"; WO="$(printf '%s' "$MA_O" | sha)"
@@ -289,17 +293,19 @@ if [ "$MA_READY" = 1 ]; then
         || no "the primary was affected by the other account's outage"
     m2_wait ma-offline.txt "$WO" 20 && ok "the second account's offline write is readable from its mount" || no "the offline write is not readable on the second account's mount (data loss)"
     for _ in $(seq 1 60); do
-        [ "$(grep -c 'CONNECTIVITY lost' "$MA_NLOG")" -gt "$LOST2" ] && break
+        [ "$(grep -cE "$DOWN_RE" "$MA_NLOG")" -gt "$LOST2" ] && break
         sleep 1
     done
-    [ "$(grep -c 'CONNECTIVITY lost' "$MA_NLOG")" -gt "$LOST2" ] && ok "the second account noticed the outage (CONNECTIVITY lost)" || no "the second account never went offline"
-    [ "$(ma_logs1 | grep -c 'CONNECTIVITY lost')" = "$LOST1" ] && ok "the primary never went offline" \
-        || no "the primary logged CONNECTIVITY lost during the other account's outage"
+    [ "$(grep -cE "$DOWN_RE" "$MA_NLOG")" -gt "$LOST2" ] && ok "the second account noticed the outage and queued the write" || no "the second account never noticed its server was down"
+    sleep 5
+    [ "$(ma_logs1 | grep -cE "$DOWN_RE")" = "$LOST1" ] && ok "the primary never went offline or deferred a write" \
+        || no "the primary logged an outage during the other account's outage"
     [ "$(b2_code ma-offline.txt)" = 404 ] && ok "the offline write waits locally: it is not on the server that is cut off" || no "the offline write reached the server that is cut off?"
     iptables -D OUTPUT -p tcp -d 127.0.0.1 --dport "$MA_PORT" -j REJECT --reject-with tcp-reset 2>/dev/null || true
     echo "    (second account's server reachable again)"
     b2_wait ma-offline.txt "$WO" 120 && ok "the second account's offline write syncs to its server when it returns" \
         || no "the offline write never reached the second account's server (data loss)"
+    [ "$(grep -c 'CONNECTIVITY restored' "$MA_NLOG")" -gt "$BACK2" ] && ok "the second account logged that connectivity was restored" || no "no 'CONNECTIVITY restored' in the second account's log"
     [ "$(b1_code ma-offline.txt)" = 404 ] && [ "$(b2_code ma-while-down.txt)" = 404 ] \
         && ok "neither outage-time file reached the wrong server" || no "an outage-time file reached the wrong server"
 else
@@ -363,18 +369,14 @@ if [ "$MA_READY" = 1 ]; then
     # core/wipe/check says wipe. The daemon's next connectivity probe (<= 30 s) finds out.
     touch "$MA_WIPE_FLAG"
     echo "    (the second account's server revoked it and requested a remote wipe)"
-    for _ in $(seq 1 150); do
+    for _ in $(seq 1 120); do
+        grep -q 'REMOTE_WIPE: cleared credentials' "$MA_NLOG" && break
         kill -0 "$MA_DAEMON" 2>/dev/null || break
         sleep 1
     done
-    if kill -0 "$MA_DAEMON" 2>/dev/null; then
-        no "the wiped account's daemon is still running after 150 s"
-        tail -15 "$MA_NLOG" | sed 's/^/    (second) /'
-    else
-        wait "$MA_DAEMON" 2>/dev/null; MA_RC=$?
-        grep -q 'REMOTE WIPE requested by server' "$MA_NLOG" && ok "the second account's daemon executed the wipe and stopped (exit $MA_RC)" \
-            || no "the second account's daemon stopped (exit $MA_RC) without a wipe: $(tail -3 "$MA_NLOG" | tr '\n' '|')"
-    fi
+    grep -q 'REMOTE WIPE requested by server' "$MA_NLOG" && ok "the second account's daemon executed the wipe the server asked for" \
+        || { no "the second account never executed the wipe: $(tail -3 "$MA_NLOG" | tr '\n' '|')"; }
+    sleep 3
     grep -q '^WIPE_CHECK' "$MA_PLOG" && grep -q '^WIPE_SUCCESS' "$MA_PLOG" \
         && ok "it asked the server whether to wipe and confirmed it did" || no "the server saw no wipe check/confirmation ($(grep -c '^WIPE' "$MA_PLOG") wipe requests)"
     grep -q '^password: ""' "$MA_CFG" && grep -q "^username: \"$MA_U2\"" "$MA_CFG" && grep -q "^url: " "$MA_CFG" \
@@ -386,6 +388,19 @@ if [ "$MA_READY" = 1 ]; then
         ok "the wiped account's cache is deleted"
     else
         no "the wiped account's cache is still there ($(find "$MA_CACHE2" -type f | wc -l) files)"
+    fi
+
+    # A wiped account's daemon must stop and let go of its mount: nothing is left to serve.
+    for _ in $(seq 1 30); do
+        kill -0 "$MA_DAEMON" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$MA_DAEMON" 2>/dev/null; then
+        no "the wiped account's daemon is still running and mounted 30 s after the wipe ($(mountpoint -q "$MA_MOUNT" && echo mounted || echo unmounted)): it only sets its shutdown flag and then waits for the FUSE session to end"
+        kill -9 "$MA_DAEMON" 2>/dev/null; wait "$MA_DAEMON" 2>/dev/null
+        fusermount3 -uz "$MA_MOUNT" 2>/dev/null || umount -l "$MA_MOUNT" 2>/dev/null
+    else
+        wait "$MA_DAEMON" 2>/dev/null; ok "the wiped account's daemon exited (status $?) and its mount is $(mountpoint -q "$MA_MOUNT" && echo STILL MOUNTED || echo gone)"
     fi
 
     # The other account: nothing changed
