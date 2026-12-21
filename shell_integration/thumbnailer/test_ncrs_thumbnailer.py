@@ -116,7 +116,8 @@ class TestNcrsThumbnailer(unittest.TestCase):
         return ['ncrs-thumbnailer', str(size), self.src_uri, self.dst]
 
     def _env(self):
-        return {'XDG_RUNTIME_DIR': self.tmpdir, 'XDG_CACHE_HOME': self.tmpdir}
+        return {'XDG_RUNTIME_DIR': self.tmpdir, 'XDG_CACHE_HOME': self.tmpdir,
+                'XDG_CONFIG_HOME': self.tmpdir}
 
     # ── 1. XDG cache hit ──────────────────────────────────────────────────────
 
@@ -285,6 +286,158 @@ class TestNcrsThumbnailer(unittest.TestCase):
         _run_main(['ncrs-thumbnailer', '256', uri,
                    os.path.join(self.tmpdir, 'out2.png')], self._env())
         self.assertIn(f'STATUS {src}', received)
+
+
+# ── Several accounts ──────────────────────────────────────────────────────────
+
+class TestMultiAccountRouting(unittest.TestCase):
+    """The file goes to the daemon of the account whose mount point contains it.
+    Fake daemons on temp sockets; nothing here touches a real socket or mount."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='ncrs_thumb_ma_')
+        self.runtime = os.path.join(self.tmpdir, 'run')
+        self.cfg = os.path.join(self.tmpdir, 'cfg')
+        self.mount_a = os.path.join(self.tmpdir, 'mount_a')
+        self.mount_b = os.path.join(self.tmpdir, 'mount_b')
+        for d in (self.runtime, os.path.join(self.cfg, 'ncrs', 'accounts'),
+                  self.mount_a, self.mount_b):
+            os.makedirs(d)
+        os.makedirs(os.path.join(self.tmpdir, 'thumbnails', 'normal'))
+        self._orig_mount = _mod._mount_point
+        _mod._mount_point = lambda: self.mount_a
+        self.write_account('work', self.mount_b)
+
+    def tearDown(self):
+        _mod._mount_point = self._orig_mount
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def write_account(self, ident, mount):
+        with open(os.path.join(self.cfg, 'ncrs', 'accounts', ident + '.yaml'), 'w') as f:
+            f.write(f'mount_point: "{mount}"\n')
+
+    def sock(self, name):
+        return os.path.join(self.runtime, name)
+
+    def env(self):
+        return {'XDG_RUNTIME_DIR': self.runtime, 'XDG_CACHE_HOME': self.tmpdir,
+                'XDG_CONFIG_HOME': self.cfg}
+
+    def src(self, mount, name='doc.pdf'):
+        path = os.path.join(mount, name)
+        open(path, 'wb').close()
+        return path
+
+    def run_thumb(self, src):
+        dst = os.path.join(self.tmpdir, 'out.png')
+        return _run_main(['ncrs-thumbnailer', '256', 'file://' + src, dst], self.env()), dst
+
+    def test_a_file_on_the_secondary_mount_asks_the_secondary_daemon(self):
+        src = self.src(self.mount_b)
+        primary, secondary = [], []
+        _ipc_server(self.sock('ncrs.sock'), {}, extra_action=primary.append)
+        _ipc_server(self.sock('ncrs-work.sock'), {
+            f'STATUS {src}': 'remote', f'THUMBNAIL {src}': 'error',
+        }, extra_action=secondary.append)
+        self.assertEqual(self.run_thumb(src)[0], 1)
+        self.assertEqual(secondary, [f'STATUS {src}', f'THUMBNAIL {src}'])
+        self.assertEqual(primary, [])
+
+    def test_a_file_on_the_primary_mount_asks_the_primary_daemon(self):
+        src = self.src(self.mount_a)
+        primary, secondary = [], []
+        _ipc_server(self.sock('ncrs.sock'), {
+            f'STATUS {src}': 'remote', f'THUMBNAIL {src}': 'error',
+        }, extra_action=primary.append)
+        _ipc_server(self.sock('ncrs-work.sock'), {}, extra_action=secondary.append)
+        self.assertEqual(self.run_thumb(src)[0], 1)
+        self.assertEqual(primary, [f'STATUS {src}', f'THUMBNAIL {src}'])
+        self.assertEqual(secondary, [])
+
+    def test_the_secondary_preview_lands_in_the_cache_and_is_used(self):
+        src = self.src(self.mount_b)
+        uri = 'file://' + src
+        xdg_path = os.path.join(self.tmpdir, 'thumbnails', 'normal',
+                                hashlib.md5(uri.encode()).hexdigest() + '.png')
+        _ipc_server(self.sock('ncrs-work.sock'), {
+            f'STATUS {src}': 'remote', f'THUMBNAIL {src}': 'ok',
+        }, extra_action=lambda c: _make_png(xdg_path) if c.startswith('THUMBNAIL') else None)
+        code, dst = self.run_thumb(src)
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(dst))
+
+    def test_a_file_outside_every_mount_touches_no_socket(self):
+        outside = os.path.join(self.tmpdir, 'elsewhere')
+        os.makedirs(outside)
+        src = self.src(outside)
+        seen = []
+        _ipc_server(self.sock('ncrs.sock'), {}, extra_action=seen.append)
+        _ipc_server(self.sock('ncrs-work.sock'), {}, extra_action=seen.append)
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+            self.assertEqual(self.run_thumb(src)[0], 0)
+        self.assertEqual(seen, [])
+
+    def test_the_deepest_mount_wins(self):
+        nested = os.path.join(self.mount_a, 'work')
+        os.makedirs(nested)
+        self.write_account('inner', nested)
+        src = self.src(nested)
+        primary, inner = [], []
+        _ipc_server(self.sock('ncrs.sock'), {}, extra_action=primary.append)
+        _ipc_server(self.sock('ncrs-inner.sock'), {f'STATUS {src}': 'kept'},
+                    extra_action=inner.append)
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+            self.run_thumb(src)
+        self.assertEqual(inner, [f'STATUS {src}'])
+        self.assertEqual(primary, [])
+
+    def test_a_dead_secondary_does_not_affect_the_primary(self):
+        dead = self.src(self.mount_b)
+        live = self.src(self.mount_a, 'live.pdf')
+        # A stale socket file nobody listens on.
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(self.sock('ncrs-work.sock'))
+        stale.close()
+        received = []
+        _ipc_server(self.sock('ncrs.sock'), {
+            f'STATUS {live}': 'remote', f'THUMBNAIL {live}': 'error',
+        }, extra_action=received.append)
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+            # The dead account's file falls back to local rendering...
+            self.assertEqual(self.run_thumb(dead)[0], 0)
+        # ...and the primary account's file is still served by its daemon.
+        self.assertEqual(self.run_thumb(live)[0], 1)
+        self.assertEqual(received, [f'STATUS {live}', f'THUMBNAIL {live}'])
+
+    def test_no_secondary_daemon_means_no_ipc_for_its_files(self):
+        src = self.src(self.mount_b)
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)), \
+             patch.object(socket.socket, 'connect', side_effect=AssertionError('no socket expected')):
+            self.assertEqual(self.run_thumb(src)[0], 0)
+
+    def test_invalid_account_ids_and_ncrs_default_sock_are_ignored(self):
+        self.write_account('BAD', self.mount_b)
+        self.write_account('default', self.mount_b)
+        src = self.src(self.mount_b)
+        seen = []
+        # Neither the config nor a `ncrs-default.sock` makes `default` own mount_b.
+        _ipc_server(self.sock('ncrs-default.sock'), {}, extra_action=seen.append)
+        _ipc_server(self.sock('ncrs-BAD.sock'), {}, extra_action=seen.append)
+        _ipc_server(self.sock('ncrs-work.sock'), {f'STATUS {src}': 'kept'},
+                    extra_action=seen.append)
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+            self.run_thumb(src)
+        self.assertEqual(seen, [f'STATUS {src}'])
+
+    def test_ipc_defaults_to_the_primary_socket(self):
+        _ipc_server(self.sock('ncrs.sock'), {'STATUS /a': 'kept'})
+        with patch.dict(os.environ, self.env()):
+            self.assertEqual(ipc('STATUS /a'), 'kept')
+
+    def test_ipc_refuses_control_characters(self):
+        with patch.object(socket.socket, 'connect', side_effect=AssertionError('no socket expected')):
+            self.assertIsNone(ipc('STATUS /m/x\nPURGE_CACHE'))
 
 
 if __name__ == '__main__':
