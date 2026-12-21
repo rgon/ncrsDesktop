@@ -7,8 +7,8 @@
 #
 # The build context is a directory scripts/e2e-systemd.sh stages with just:
 # Dockerfile, ncrs.deb (the prebuilt daemon, see the verify skill),
-# ncrs.service (packaging/ncrs.service, unchanged), chunkdav.py, test.sh,
-# chunkdav.service, boot.sh.
+# ncrs.service and ncrs@.service (packaging/, unchanged), chunkdav.py, test.sh,
+# test-accounts.sh, chunkdav.service, chunkdav2.service, boot.sh.
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -27,16 +27,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ncrs.deb /tmp/ncrs.deb
 RUN dpkg-deb --extract /tmp/ncrs.deb /tmp/deb && install -m 0755 /tmp/deb/usr/bin/ncrs /usr/bin/ncrs \
     && rm -rf /tmp/deb /tmp/ncrs.deb
-COPY ncrs.service /usr/lib/systemd/user/ncrs.service
+COPY ncrs.service ncrs@.service /usr/lib/systemd/user/
 
 # The WebDAV front (chunked uploads + a slow marker) runs as a system service
 # next to it; it forwards to the rclone container on the network as "webdav".
 COPY chunkdav.py /e2e/chunkdav.py
 COPY chunkdav.service /etc/systemd/system/chunkdav.service
-RUN systemctl enable chunkdav.service
-COPY test.sh boot.sh /e2e/
-RUN chmod +x /e2e/chunkdav.py /e2e/test.sh /e2e/boot.sh \
-    && touch /var/log/chunkdav.log && chmod 0644 /var/log/chunkdav.log \
+# A second backend (another user, another directory) for the secondary account
+# of the two-instance test: chunkdav2 on :8091 in front of the "webdav2" container.
+COPY chunkdav2.service /etc/systemd/system/chunkdav2.service
+RUN systemctl enable chunkdav.service chunkdav2.service
+COPY test.sh test-accounts.sh boot.sh /e2e/
+RUN chmod +x /e2e/chunkdav.py /e2e/test.sh /e2e/test-accounts.sh /e2e/boot.sh \
+    && touch /var/log/chunkdav.log /var/log/chunkdav2.log && chmod 0644 /var/log/chunkdav.log /var/log/chunkdav2.log \
     && mkdir -p /var/log/journal
 
 # The test user: lingering, so logind starts user@1000.service at boot; in
@@ -46,7 +49,8 @@ RUN userdel -r ubuntu 2>/dev/null; \
     useradd -m -u 1000 -s /bin/bash -G systemd-journal tester \
     && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester \
     && install -d -o tester -g tester -m 0700 /home/tester/.config /home/tester/.config/ncrs \
-    && install -d -o tester -g tester /home/tester/Nextcloud \
+    && install -d -o tester -g tester -m 0700 /home/tester/.config/ncrs/accounts \
+    && install -d -o tester -g tester /home/tester/Nextcloud /home/tester/Nextcloud-second \
     && printf '%s\n' \
         'url: "http://127.0.0.1:8090/remote.php/dav/files/testuser/"' \
         'username: "testuser"' \
@@ -58,7 +62,21 @@ RUN userdel -r ubuntu 2>/dev/null; \
         'optimistic_listing: false' \
         'auto_keep_cached_files: false' \
         > /home/tester/.config/ncrs/config.yaml \
-    && chown tester:tester /home/tester/.config/ncrs/config.yaml && chmod 0600 /home/tester/.config/ncrs/config.yaml
+    && chown tester:tester /home/tester/.config/ncrs/config.yaml && chmod 0600 /home/tester/.config/ncrs/config.yaml \
+    # The secondary account "second" (ncrs@second.service): its own server user,
+    # its own backend directory, its own mount point; the cache dir is keyed by the URL.
+    && printf '%s\n' \
+        'url: "http://127.0.0.1:8091/remote.php/dav/files/seconduser/"' \
+        'username: "seconduser"' \
+        'password: "secondpass"' \
+        'user: "seconduser"' \
+        'mount_point: "/home/tester/Nextcloud-second"' \
+        'allow_insecure_http: true' \
+        'http3: false' \
+        'optimistic_listing: false' \
+        'auto_keep_cached_files: false' \
+        > /home/tester/.config/ncrs/accounts/second.yaml \
+    && chown tester:tester /home/tester/.config/ncrs/accounts/second.yaml && chmod 0600 /home/tester/.config/ncrs/accounts/second.yaml
 
 STOPSIGNAL SIGRTMIN+3
 CMD ["/e2e/boot.sh"]
