@@ -7,6 +7,14 @@ case "$1" in
         # sets one, but an admin may have opted in for headless use).
         if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running --quiet 2>/dev/null; then
             systemctl --global disable ncrs.service || true
+            # Same for secondary accounts: no package script enables an
+            # ncrs@<id>.service instance, but an admin may have, and the
+            # template goes away with this package. A glob cannot be handed to
+            # `disable`, so name each instance by its enablement symlink.
+            for link in /etc/systemd/user/*.wants/ncrs@*.service; do
+                [ -L "$link" ] || continue
+                systemctl --global disable "${link##*/}" || true
+            done
         fi
         ;;
 esac

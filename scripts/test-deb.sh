@@ -100,6 +100,7 @@ REQUIRED=(
     ./usr/libexec/ncrs/ncrs-passthrough
     ./usr/bin/ncrs-search-provider
     ./usr/lib/systemd/user/ncrs.service
+    ./usr/lib/systemd/user/ncrs@.service
     ./usr/lib/sysctl.d/05-ncrs-quic.conf
     ./usr/share/applications/es.rgon.ncrs.Open.desktop
     ./usr/share/applications/es.rgon.ncrs.SearchProvider.desktop
@@ -228,6 +229,9 @@ if $CONTAINER; then
             grep -q 'Processing triggers for ncrs' /tmp/naut.log || { cat /tmp/naut.log; echo 'FAIL: ncrs trigger did not fire'; exit 1; }
             test -f /usr/share/doc/ncrs/config.yaml.example || { echo 'FAIL: example config missing'; exit 1; }
             ! ls /etc/systemd/user/default.target.wants/ncrs.service >/dev/null 2>&1 || { echo 'FAIL: ncrs.service globally enabled'; exit 1; }
+            test -f /usr/lib/systemd/user/ncrs@.service || { echo 'FAIL: ncrs@.service template missing'; exit 1; }
+            grep -q '^ExecStart=/usr/bin/ncrs --account %i\$' /usr/lib/systemd/user/ncrs@.service || { echo 'FAIL: ncrs@.service does not run ncrs --account %i'; exit 1; }
+            ! ls /etc/systemd/user/*.wants/ncrs@*.service >/dev/null 2>&1 || { echo 'FAIL: an ncrs@ instance is globally enabled'; exit 1; }
             /usr/bin/ncrs --print-default-config | grep -q 'ncRS Desktop configuration' || { echo 'FAIL: ncrs --print-default-config'; exit 1; }
             # libcap2-bin is a Recommends, so apt installed it: the helper is capped,
             # the daemon is not.

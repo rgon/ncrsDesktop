@@ -1,0 +1,46 @@
+# Template unit for a secondary Nextcloud account (docs/plans/2026-12-21-multi-account.md):
+# `ncrs@work.service` runs `ncrs --account work`, which reads
+# ~/.config/ncrs/accounts/work.yaml and listens on $XDG_RUNTIME_DIR/ncrs-work.sock.
+# The primary account stays on ncrs.service. Never enabled by the package: the
+# GUI (or the user) creates an account's config and starts its instance.
+# Everything below is ncrs.service's, per instance: each has its own fd store,
+# watchdog, restart limit and mount, so one account's crash, hang or stop leaves
+# the others alone.
+[Unit]
+Description=ncRS Nextcloud virtual filesystem (account %i)
+Documentation=https://github.com/rgon/ncrsDesktop
+After=network-online.target
+Wants=network-online.target
+# A daemon that keeps failing — even right after taking the mount over — makes
+# the unit fail after 5 starts in 2 min; systemd then drops the stored FUSE
+# descriptor and programs on the mount get ENOTCONN instead of waiting forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Never set NoNewPrivileges= (nor SystemCallFilter=, RestrictNamespaces= and the
+# other options that imply it in a user unit): it would make the kernel ignore
+# fusermount3's set-uid bit, which ncrs needs to mount and unmount, and the
+# file capability of /usr/libexec/ncrs/ncrs-passthrough (FUSE passthrough).
+ExecStart=/usr/bin/ncrs --account %i
+Restart=on-failure
+# Programs on the mount block (rather than fail) while it restarts — see below —
+# so come back quickly.
+RestartSec=3
+# Daemon-restart survival (docs/restart-survival.md): ncrs parks its live FUSE
+# descriptor in the fd store (sd_notify FDSTORE=1) and takes it back from
+# LISTEN_FDS after a crash or a `systemctl --user restart`, so the mount and
+# open files survive. NotifyAccess is what exports NOTIFY_SOCKET to a
+# Type=simple service.
+NotifyAccess=main
+FileDescriptorStoreMax=4
+# Keep the store across restarts only (systemd >= 254; also its default): a
+# `systemctl --user stop` or a failed unit drops it, which ends the mount.
+FileDescriptorStorePreserve=restart
+# ncrs pings while its global locks and FUSE workers make progress; a hung
+# daemon is killed and restarted, and the mount waits for the new one.
+WatchdogSec=90
+
+[Install]
+WantedBy=default.target
