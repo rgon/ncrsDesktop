@@ -3,8 +3,10 @@
 GNOME Shell Search Provider for ncRS.
 
 Exposes Nextcloud server-side search results in the GNOME Activities
-overview (Super key).  Communicates with the ncRS daemon over its Unix
-socket using the SEARCH IPC command.
+overview (Super key).  Communicates with the ncRS daemons over their Unix
+sockets using the SEARCH IPC command.  There is one daemon per account (the
+primary on ncrs.sock, a secondary one on ncrs-<id>.sock); every running one is
+queried and the results are merged.
 
 Install:
   ./install.sh
@@ -13,9 +15,14 @@ Install:
 
 import json
 import os
+import re
 import socket
+import stat
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 import gi
@@ -59,42 +66,127 @@ IFACE_XML = """
 
 SOCKET_TIMEOUT = 10.0
 
+# Protocol version announced with HELLO (see PROTOCOL.md) and our client id.
+PROTOCOL_VERSION = 3
+CLIENT_ID = "ncrs-search"
 
-def _sock_path():
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return os.path.join(runtime, "ncrs.sock")
+PRIMARY_ID = "default"
+_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_MOUNT_TTL = 300.0  # seconds a daemon's HELLO-reported mount point is trusted
+_PAUSE_MIN = 5.0  # first pause after an account failed to answer a search
+_PAUSE_MAX = 60.0
+# Separates the account id from the result id of a secondary account's result,
+# so results of different accounts can never collide. The primary account's
+# result ids are left as they always were.
+_RID_SEP = "\x1f"
 
 
-def _ipc_search(term):
+def _account_id_from_socket_name(name):
+    """The account a socket file name belongs to, or None if it is not one of
+    ours. ``default`` always means the unsuffixed socket, so ``ncrs-default.sock``
+    is not a valid name."""
+    if name == "ncrs.sock":
+        return PRIMARY_ID
+    if name.startswith("ncrs-") and name.endswith(".sock"):
+        ident = name[len("ncrs-"):-len(".sock")]
+        if ident != PRIMARY_ID and _ID_RE.fullmatch(ident):
+            return ident
+    return None
+
+
+def _socket_dirs():
+    """Where the daemons put their sockets, as the daemon resolves it:
+    $XDG_RUNTIME_DIR, else a private per-uid directory under the temp dir
+    (/run/user/<uid> is tried first when unset: it is where this provider
+    always looked)."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return [xdg]
+    uid = os.getuid()
+    return [
+        f"/run/user/{uid}",
+        os.path.join(os.environ.get("TMPDIR") or "/tmp", f"ncrs-{uid}"),
+    ]
+
+
+def _discover_sockets():
+    """``{account id: socket path}``, primary first. One listdir, no connection."""
+    found = {}
+    uid = os.getuid()
+    for d in _socket_dirs():
+        try:
+            if os.stat(d).st_uid != uid:
+                continue  # never trust a socket in a directory we do not own
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            ident = _account_id_from_socket_name(name)
+            if ident is None or ident in found:
+                continue
+            path = os.path.join(d, name)
+            try:
+                if stat.S_ISSOCK(os.lstat(path).st_mode):
+                    found[ident] = path
+            except OSError:
+                continue
+    return dict(sorted(found.items(), key=lambda kv: (kv[0] != PRIMARY_ID, kv[0])))
+
+
+def _config_path(acct_id):
+    base = os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ncrs"
+    )
+    if acct_id == PRIMARY_ID:
+        return os.path.join(base, "config.yaml")
+    return os.path.join(base, "accounts", f"{acct_id}.yaml")
+
+
+def _has_control_char(s):
+    return any(ord(c) < 0x20 or c == "\x7f" for c in s)
+
+
+def _read_line(s):
+    buf = b""
+    while b"\n" not in buf and len(buf) < 256 * 1024:
+        chunk = s.recv(8192)
+        if not chunk:
+            break
+        buf += chunk
+    return buf.split(b"\n", 1)[0].decode(errors="replace").strip()
+
+
+def _ipc_search(term, sock_path, want_mount=False):
+    """``(groups, mount)`` from one daemon: its result groups for *term* (an empty
+    list when it has none or answers with an error; None when the daemon could not
+    be reached) and, when *want_mount*, the mount point its HELLO reports (None if
+    it does not say). HELLO and SEARCH share one connection."""
     # One command per line: a newline in the term would start a second command.
-    if any(ord(c) < 0x20 or c == "\x7f" for c in term):
-        return []
-    sp = _sock_path()
-    if not os.path.exists(sp):
-        return []
+    if _has_control_char(term):
+        return [], None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(SOCKET_TIMEOUT)
-            s.connect(sp)
+            s.connect(sock_path)
+            mount = None
+            if want_mount:
+                s.sendall(f"HELLO {CLIENT_ID} {PROTOCOL_VERSION}\n".encode())
+                fields = _read_line(s).split("\t")
+                if fields[0] == "OK" and len(fields) > 3 and fields[3]:
+                    mount = fields[3].rstrip("/") or "/"
             s.sendall(f"SEARCH {term}\n".encode())
-            buf = b""
-            while b"\n" not in buf and len(buf) < 256 * 1024:
-                chunk = s.recv(8192)
-                if not chunk:
-                    break
-                buf += chunk
-            data = buf.decode(errors="replace").strip()
+            data = _read_line(s)
             if data.startswith("error") or not data:
-                return []
-            return json.loads(data)
+                return [], mount
+            return json.loads(data), mount
     except Exception as e:
         print(f"[ncrs-search] IPC error: {e}", file=sys.stderr)
-        return []
+        return None, None
 
 
-def _load_mount_point():
-    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    config_path = os.path.join(config_home, "ncrs", "config.yaml")
+def _load_mount_point(config_path=None):
+    if config_path is None:
+        config_path = _config_path(PRIMARY_ID)
     try:
         with open(config_path) as f:
             for line in f:
@@ -111,28 +203,78 @@ def _load_mount_point():
 class NcrsSearchProvider:
     def __init__(self):
         self._results = {}
-        self._mount = _load_mount_point()
+        self._mounts = {}  # account id → (mount point, expiry) as HELLO reported it
+        self._pauses = {}  # account id → (skip until, last pause) after a failure
+        self._lock = threading.Lock()
+
+    def _mount_for(self, acct_id):
+        """The mount point of an account: what its daemon reported, else its config."""
+        with self._lock:
+            known = self._mounts.get(acct_id)
+        if known and known[0] and known[1] > time.monotonic():
+            return known[0]
+        return _load_mount_point(_config_path(acct_id))
+
+    def _search_account(self, acct_id, sock_path, query):
+        with self._lock:
+            known = self._mounts.get(acct_id)
+            skip_until = self._pauses.get(acct_id, (0.0, 0.0))[0]
+        if time.monotonic() < skip_until:
+            return acct_id, None  # failed recently: do not make every keystroke wait for it
+        need_hello = not known or known[1] <= time.monotonic()
+        groups, mount = _ipc_search(query, sock_path, want_mount=need_hello)
+        with self._lock:
+            if groups is None:
+                # Unreachable or wedged: skip it for a growing pause, and
+                # re-handshake when it is back (it may have a new mount point).
+                last = self._pauses.get(acct_id, (0.0, 0.0))[1]
+                pause = min(max(last * 2, _PAUSE_MIN), _PAUSE_MAX)
+                self._pauses[acct_id] = (time.monotonic() + pause, pause)
+                self._mounts.pop(acct_id, None)
+                return acct_id, None
+            self._pauses.pop(acct_id, None)
+            if need_hello:
+                # A daemon that does not answer HELLO (v2) falls back to its config.
+                self._mounts[acct_id] = (mount, time.monotonic() + _MOUNT_TTL)
+        return acct_id, groups
 
     def _do_search(self, terms):
         query = " ".join(terms).strip()
         if len(query) < 3:
             return []
-        groups = _ipc_search(query)
+        socks = _discover_sockets()
+        with self._lock:
+            for gone in set(self._pauses) - set(socks):
+                self._pauses.pop(gone, None)  # the daemon went away: forget its pause
+        answers = []
+        if socks:
+            with ThreadPoolExecutor(max_workers=len(socks)) as ex:
+                answers = list(ex.map(
+                    lambda kv: self._search_account(kv[0], kv[1], query), socks.items()
+                ))
         self._results.clear()
         ids = []
-        for group in groups:
-            provider_name = group.get("provider_name", "")
-            provider_id = group.get("provider_id", "")
-            for entry in group.get("entries", []):
-                rid = entry.get("resource_url", "") or entry.get("title", "")
-                if not rid:
-                    continue
-                self._results[rid] = {
-                    "entry": entry,
-                    "provider_name": provider_name,
-                    "provider_id": provider_id,
-                }
-                ids.append(rid)
+        # With several accounts answering, each group says which one it is from.
+        several = sum(1 for _a, g in answers if g) > 1
+        for acct_id, groups in answers:
+            for group in groups or []:
+                provider_name = group.get("provider_name", "")
+                if several:
+                    provider_name = f"{provider_name} ({acct_id})"
+                provider_id = group.get("provider_id", "")
+                for entry in group.get("entries", []):
+                    rid = entry.get("resource_url", "") or entry.get("title", "")
+                    if not rid:
+                        continue
+                    if acct_id != PRIMARY_ID:
+                        rid = f"{acct_id}{_RID_SEP}{rid}"
+                    self._results[rid] = {
+                        "entry": entry,
+                        "provider_name": provider_name,
+                        "provider_id": provider_id,
+                        "account": acct_id,
+                    }
+                    ids.append(rid)
         return ids
 
     def GetInitialResultSet(self, terms):
@@ -177,14 +319,15 @@ class NcrsSearchProvider:
         provider_id = info["provider_id"]
         url = entry.get("resource_url", "")
 
-        if provider_id == "files" and self._mount:
+        mount = self._mount_for(info.get("account", PRIMARY_ID))
+        if provider_id == "files" and mount:
             title = entry.get("title", "")
             subline = entry.get("subline", "")
             if subline:
                 clean = subline.removeprefix("in ").strip().strip("/")
-                local = os.path.join(self._mount, clean, title) if clean else os.path.join(self._mount, title)
+                local = os.path.join(mount, clean, title) if clean else os.path.join(mount, title)
             else:
-                local = os.path.join(self._mount, title)
+                local = os.path.join(mount, title)
             if os.path.exists(local):
                 try:
                     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -264,19 +407,23 @@ def on_bus_acquired(connection, name):
     )
 
 
-def on_name_lost(connection, name):
-    loop.quit()
+def main():
+    loop = GLib.MainLoop()
+
+    def on_name_lost(connection, name):
+        loop.quit()
+
+    Gio.bus_own_name(
+        Gio.BusType.SESSION,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.NONE,
+        on_bus_acquired,
+        None,
+        on_name_lost,
+    )
+
+    loop.run()
 
 
-loop = GLib.MainLoop()
-
-Gio.bus_own_name(
-    Gio.BusType.SESSION,
-    BUS_NAME,
-    Gio.BusNameOwnerFlags.NONE,
-    on_bus_acquired,
-    None,
-    on_name_lost,
-)
-
-loop.run()
+if __name__ == "__main__":
+    main()
