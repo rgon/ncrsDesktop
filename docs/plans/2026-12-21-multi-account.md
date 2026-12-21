@@ -176,4 +176,9 @@ Follow-ups, not done:
   the GUI edits a secondary's YAML itself (`accounts.rs`). Move it into core and delete the copy.
 - A daemon `SHUTDOWN` IPC verb, so the GUI can stop a daemon it didn't start through systemd
   without `fusermount -u`. Adds protocol surface; not decided.
+- A deterministic startup refusal (account clash, bad id, missing config) exits 1/2 and
+  `Restart=on-failure` retries until the start limit trips. A distinct exit code with
+  `RestartPreventExitStatus=` in both unit files would stop that at once; `mount_ncfs` returns a
+  string error today, so it needs a typed refusal first. Rare now that the GUI checks isolation
+  when settings change.
 - KF5/Qt5 Dolphin build is only exercised by CI.
