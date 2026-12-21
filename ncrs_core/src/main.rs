@@ -180,6 +180,12 @@ fn main() {
     }
 
     if let Err(e) = ncrs_core::mount_ncfs(opts, None, None, None, None, None, None) {
+        if e == "REMOTE_WIPE" {
+            // Done, not failed: exit 0 so systemd (Restart=on-failure) does not
+            // start a daemon that now has no credentials, over and over.
+            eprintln!("ncrs: the server wiped this device; its cache and credentials are removed");
+            return;
+        }
         eprintln!("ncrs: {}", e);
         std::process::exit(1);
     }
