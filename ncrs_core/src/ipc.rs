@@ -1275,7 +1275,9 @@ fn handle_client_loop(
                 Some(Err(_)) => "error: EVENTS takes a sequence number".to_string(),
             }
         } else if let Some(rest) = trimmed.strip_prefix("HELLO ") {
-            // `HELLO <client-id> <proto>` → `OK\t<proto>\t<pkg>\t<mount>\t<caps>`.
+            // `HELLO <client-id> <proto>` → `OK\t<proto>\t<pkg>\t<mount>\t<caps>\t<account>`.
+            // The trailing account id is additive: clients ignore fields they do not know
+            // (shell_integration/file-managers/PROTOCOL.md).
             let mut parts = rest.split_whitespace();
             let id = sanitize_client_id(parts.next().unwrap_or(""));
             let proto = parts.next().and_then(|p| p.parse::<u32>().ok());

@@ -8,7 +8,7 @@
 #[path = "account_cli/mod.rs"]
 mod account_cli;
 
-use account_cli::{absolute, explicit_account_from_env, route_for_id, route_path};
+use account_cli::{absolute, explicit_account_from_env, normalize, route_for_id, route_path};
 use clap::{Parser, Subcommand};
 use ncrs_core::account::{self, AccountId, AccountInfo};
 use std::collections::HashMap;
@@ -147,16 +147,16 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Keep { paths } => {
             for p in paths {
-                check(conns.to(&by_path(&p))?.request(&format!("KEEP {}", absolute(&p).display()))?)?;
+                check(conns.to(&by_path(&p))?.request(&format!("KEEP {}", normalize(&absolute(&p)).display()))?)?;
             }
         }
         Cmd::Evict { paths } => {
             for p in paths {
-                check(conns.to(&by_path(&p))?.request(&format!("EVICT {}", absolute(&p).display()))?)?;
+                check(conns.to(&by_path(&p))?.request(&format!("EVICT {}", normalize(&absolute(&p)).display()))?)?;
             }
         }
         Cmd::Weburl { path, open } => {
-            let url = check(conns.to(&by_path(&path))?.request(&format!("WEBURL {}", absolute(&path).display()))?)?;
+            let url = check(conns.to(&by_path(&path))?.request(&format!("WEBURL {}", normalize(&absolute(&path)).display()))?)?;
             if open {
                 std::process::Command::new("xdg-open")
                     .arg(&url)
@@ -168,7 +168,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Status { paths } => {
             for p in paths {
-                let abs = absolute(&p);
+                let abs = normalize(&absolute(&p));
                 let status = conns.to(&by_path(&p))?.request(&format!("STATUS {}", abs.display()))?;
                 println!("{}\t{}", status, abs.display());
             }

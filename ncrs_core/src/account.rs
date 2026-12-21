@@ -11,7 +11,7 @@
 //! adapters) uses the `*_for` functions with an explicit [`AccountId`].
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -217,12 +217,32 @@ pub fn resolve_for_path(path: &Path) -> Option<AccountInfo> {
     resolve_in(path, &configured()).cloned()
 }
 
+/// Folds `.` and `..` away lexically, without touching the filesystem (a
+/// canonicalize would stat through a mount). Mount points and paths are compared
+/// in this form, so `/home/u/x/../Nextcloud` and `/home/u/Nextcloud` are the same place.
+pub fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `/..` is `/`; only a relative path keeps a leading `..`.
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// [`resolve_for_path`] over a given list, for callers that already hold one (and tests).
 pub fn resolve_in<'a>(path: &Path, accounts: &'a [AccountInfo]) -> Option<&'a AccountInfo> {
     accounts
         .iter()
-        .filter(|a| a.mount_point.as_deref().is_some_and(|m| !m.as_os_str().is_empty() && path.starts_with(m)))
-        .max_by_key(|a| a.mount_point.as_deref().map(|m| m.components().count()).unwrap_or(0))
+        .filter(|a| a.mount_point.as_deref().is_some_and(|m| !m.as_os_str().is_empty() && path.starts_with(normalize(m))))
+        .max_by_key(|a| a.mount_point.as_deref().map(|m| normalize(m).components().count()).unwrap_or(0))
 }
 
 // ── Keeping accounts apart ───────────────────────────────────────────────────
@@ -242,8 +262,12 @@ pub(crate) fn ensure_isolated_among(
     others: &[AccountInfo],
 ) -> Result<(), String> {
     let my_key = crate::url_to_dir_name(url);
+    let mount_point = normalize(mount_point);
+    let mount_point = mount_point.as_path();
     for other in others.iter().filter(|a| a.id != *me) {
         if let Some(m) = other.mount_point.as_deref().filter(|m| !m.as_os_str().is_empty()) {
+            let m = normalize(m);
+            let m = m.as_path();
             if mount_point.starts_with(m) || m.starts_with(mount_point) {
                 return Err(format!(
                     "account '{}' cannot use mount point {}: account '{}' ({}) already uses {}",
@@ -403,6 +427,28 @@ mod tests {
         assert!(ensure_isolated_among(&me, Path::new("/home/u"), fresh, &list).is_err());
         let e = ensure_isolated_among(&me, Path::new("/home/u/Nextcloud-3"), "https://b.example/remote.php/dav/files/me/", &list).unwrap_err();
         assert!(e.contains("same URL"), "{e}");
+    }
+
+    #[test]
+    fn a_clash_is_found_through_dot_dot_and_dot_segments() {
+        let (_d, list) = setup();
+        let me = id("third");
+        let fresh = "https://c.example/remote.php/dav/files/me/";
+        for sneaky in ["/home/u/docs/../Nextcloud", "/home/u/./Nextcloud", "/home/u/Nextcloud/sub/.."] {
+            assert!(ensure_isolated_among(&me, Path::new(sneaky), fresh, &list).is_err(), "{sneaky}");
+        }
+        // And the same for a mount point written with `..` in the other account's config.
+        let mut list = list;
+        list[0].mount_point = Some(PathBuf::from("/home/u/docs/../Nextcloud"));
+        assert!(ensure_isolated_among(&me, Path::new("/home/u/Nextcloud/x"), fresh, &list).is_err());
+        assert_eq!(resolve_in(Path::new("/home/u/Nextcloud/f"), &list).map(|a| a.id.as_str()), Some("default"));
+    }
+
+    #[test]
+    fn normalize_folds_dots_without_leaving_the_root() {
+        assert_eq!(normalize(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
+        assert_eq!(normalize(Path::new("/..")), Path::new("/"));
+        assert_eq!(normalize(Path::new("a/../../b")), Path::new("../b"));
     }
 
     #[test]
