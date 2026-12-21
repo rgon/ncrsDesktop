@@ -13,3 +13,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
         python3 \
     && rm -rf /var/lib/apt/lists/*
+RUN rustup component add clippy
