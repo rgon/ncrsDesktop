@@ -744,6 +744,19 @@ async fn remove_account(
 
     // Stop first: if the mount is busy nothing has been deleted and the account stays as it was.
     stop_daemon(&acct).await?;
+
+    // The config file goes first, and only once it is gone is the account marked removed:
+    // if the delete fails the account must stay whole (stopped, config and keyring intact,
+    // its loops still running) so the user can start it again or retry.
+    let doomed = cfg_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if doomed.exists() {
+            std::fs::remove_file(&doomed).map_err(|e| format!("delete {}: {}", doomed.display(), e))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     acct.next_generation();
     acct.removed.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -754,9 +767,6 @@ async fn remove_account(
             if let Err(e) = ncrs_core::config::delete_password_from_keyring(user, url) {
                 log::warn!("remove {}: keyring delete: {}", removed_id, e);
             }
-        }
-        if cfg_path.exists() {
-            std::fs::remove_file(&cfg_path).map_err(|e| format!("delete {}: {}", cfg_path.display(), e))?;
         }
         if wipe_cache {
             if let (Some(url), Some(root)) = (url.as_deref(), dirs::cache_dir()) {
@@ -831,6 +841,12 @@ fn save_settings_for(id: &AccountId, values: &ncrs_core::config::ConfigSettings)
 #[tauri::command]
 fn save_config_values(reg: Reg, account: Option<String>, values: ncrs_core::config::ConfigSettings) -> Result<(), String> {
     let acct = reg.resolve(account.as_deref())?;
+    // A new folder must not collide with another account's. Login checks this; a daemon
+    // would only refuse it at its next start, and under systemd keep restarting.
+    if !values.mount_point.trim().is_empty() {
+        let url = account::configured().into_iter().find(|a| a.id == acct.id).and_then(|a| a.url).unwrap_or_default();
+        account::ensure_isolated(&acct.id, std::path::Path::new(values.mount_point.trim()), &url)?;
+    }
     save_settings_for(&acct.id, &values)?;
     let sock = acct.socket();
     // The walker limit, the streamed-upload settings and server locks apply live;

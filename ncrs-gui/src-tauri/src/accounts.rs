@@ -398,10 +398,10 @@ pub fn save_settings_at(path: &Path, settings: &ConfigSettings) -> Result<(), St
 pub fn login_config_text(webdav_url: &str, login_name: &str, mount_point: &str) -> String {
     format!(
         "# ncRS Desktop configuration\n\
-         url: \"{}\"\n\
-         username: \"{}\"\n\
+         url: {:?}\n\
+         username: {:?}\n\
          mount_point: {:?}\n\
-         user: \"{}\"\n",
+         user: {:?}\n",
         webdav_url, login_name, mount_point, login_name,
     )
 }
@@ -493,6 +493,16 @@ pub fn scope_unit_name(id: &AccountId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_name_with_quotes_cannot_break_or_extend_the_config() {
+        let nasty = "bob\"\npassword: \"x";
+        let text = login_config_text("https://c.example/remote.php/dav/files/bob/", nasty, "/home/u/Nextcloud-w");
+        let opts = ncrs_core::configuration_parser(&text).expect("still a valid config");
+        assert_eq!(opts.username.as_deref(), Some(nasty));
+        assert_eq!(opts.log_user, nasty);
+        assert!(opts.password.is_none(), "no key may be injected through a name");
+    }
     use std::sync::atomic::AtomicUsize;
 
     fn id(s: &str) -> AccountId {
