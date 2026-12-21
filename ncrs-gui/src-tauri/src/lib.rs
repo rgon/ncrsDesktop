@@ -1,222 +1,94 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId},
-    AppHandle, Emitter, EventLoopMessage, Listener, Manager, State,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, EventLoopMessage, Manager, State,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri::async_runtime::spawn;
 use tauri_plugin_notification::NotificationExt;
 use tokio::time::{sleep, Duration};
 
-use ncrs_core::{mutation_journal::{self, SharedJournal, JournalEntry, ConflictRecord}, notifications::NcNotification, search::{SearchProvider, SearchResultGroup}, ipc::StorageStats, ErrorLog, MountOptions, SyncError, SyncState, TransferMap, TransferProgress};
+use ncrs_core::account::{self, AccountId};
+use ncrs_core::{mutation_journal::{JournalEntry, ConflictRecord}, notifications::NcNotification, search::{SearchProvider, SearchResultGroup}, ipc::StorageStats, MountOptions, SyncError, SyncState, TransferProgress};
 
+mod accounts;
+mod daemon;
 mod plugins;
+mod tray;
+
+use accounts::{account_view, AccountState, AccountView, Registry};
+use daemon::{ipc_request, ncrs_binary_path, spawn_ncrs_daemon, try_clean_unmount, DaemonStart};
+use tray::{TrayAction, TrayIcon};
 
 // ── Shared app state ─────────────────────────────────────────────────────────
 
-pub struct AppState {
-    pub sync_state: Mutex<SyncState>,
-    pub mount_options: Mutex<Option<MountOptions>>,
-    pub notifications: Mutex<Vec<NcNotification>>,
-    pub error_log: ErrorLog,
-    pub transfer_map: TransferMap,
-    pub journal: SharedJournal,
-    pub paused: Arc<std::sync::atomic::AtomicBool>,
-    /// True when the daemon we're mirroring belongs to somebody else (found
-    /// already running at attach time, e.g. the ncrs systemd service) rather
-    /// than one we spawned ourselves — so quit/remount must leave its mount
-    /// and process alone instead of tearing it down.
-    pub attached: std::sync::atomic::AtomicBool,
-    /// Set to true to cancel an in-progress login flow poll loop.
-    pub login_flow_cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// Set when the GUI detects a server auth failure (e.g. 401 from notifications API).
-    /// Survives attached_poll_loop state overwrites; cleared on successful auth.
-    pub auth_error: Mutex<Option<String>>,
+/// One account's state. The GUI serves several accounts in one process; every
+/// command names the account it acts on (default: the primary).
+type Acct = Arc<AccountState>;
+type Reg<'a> = State<'a, Arc<Registry>>;
+
+/// Payload of every per-account event: which account, and what happened to it.
+#[derive(serde::Serialize, Clone)]
+pub struct AccountEvent<T> {
+    pub account: String,
+    pub payload: T,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        let tmp_dir = std::env::temp_dir().join("ncrs_default_journal");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        AppState {
-            sync_state: Mutex::new(SyncState::Idle),
-            mount_options: Mutex::new(None),
-            notifications: Mutex::new(Vec::new()),
-            error_log: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            transfer_map: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            journal: Arc::new(Mutex::new(mutation_journal::MutationJournal::load_or_create(&tmp_dir))),
-            paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            attached: std::sync::atomic::AtomicBool::new(false),
-            login_flow_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            auth_error: Mutex::new(None),
-        }
-    }
+fn emit_for<T: serde::Serialize + Clone>(app: &AppHandle, acct: &AccountState, event: &str, payload: T) {
+    app.emit(event, AccountEvent { account: acct.id.to_string(), payload }).ok();
 }
 
-// ── IPC client (attach mode) ──────────────────────────────────────────────────
-
-/// Send line verbs to a running daemon's IPC socket; one reply line per verb.
-/// Returns None when no daemon is listening (absent or stale socket).
-fn ipc_request(verbs: &[&str]) -> Option<Vec<String>> {
-    use std::io::{BufRead, Write};
-    let sock = ncrs_core::ipc::socket_path();
-    let stream = std::os::unix::net::UnixStream::connect(&sock).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
-    let mut writer = stream.try_clone().ok()?;
-    let mut reader = std::io::BufReader::new(stream);
-    let mut replies = Vec::with_capacity(verbs.len());
-    for verb in verbs {
-        writeln!(writer, "{}", verb).ok()?;
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        replies.push(line.trim().to_string());
-    }
-    Some(replies)
+/// Announces an account's new state word and re-renders the aggregate tray.
+fn emit_state(app: &AppHandle, acct: &AccountState, word: impl Into<String>) {
+    emit_for(app, acct, "sync-state-changed", word.into());
+    refresh_tray(app);
 }
 
-/// Resolve the `ncrs` daemon binary: prefer one next to our own executable
-/// (dev builds, where both land in the same target/{debug,release} dir),
-/// falling back to a bare `ncrs` resolved via PATH (the installed /usr/bin
-/// case).
-fn ncrs_binary_path() -> std::path::PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("ncrs");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    std::path::PathBuf::from("ncrs")
+fn set_state(app: &AppHandle, acct: &AccountState, state: SyncState) {
+    *acct.sync_state.lock().unwrap() = state.clone();
+    emit_state(app, acct, state.to_string());
 }
 
-/// The systemd user unit the .deb installs (packaging/ncrs.service, at
-/// /usr/lib/systemd/user/ncrs.service), and the binary it runs.
-const NCRS_UNIT: &str = "ncrs.service";
-const NCRS_UNIT_EXEC: &str = "/usr/bin/ncrs";
-
-/// How the daemon was started.
-enum DaemonStart {
-    /// As `ncrs.service`: systemd supervises it and keeps the mount alive across
-    /// its restarts (docs/restart-survival.md).
-    Service,
-    /// As a child of this process (transient scope or plain spawn).
-    Child(std::process::Child),
+/// Re-announces the account list (added, removed, or its details changed).
+fn emit_accounts(app: &AppHandle) {
+    let views = collect_account_views(app.state::<Arc<Registry>>().inner());
+    app.emit("accounts-changed", views).ok();
+    refresh_tray(app);
 }
 
-/// Runs `systemctl --user <args>`, giving up after `limit` (a wedged user bus
-/// must not hang the GUI). None when systemctl is missing or timed out;
-/// otherwise whether it succeeded and its trimmed stdout.
-fn systemctl_user(args: &[&str], limit: Duration) -> Option<(bool, String)> {
-    use std::io::Read;
-    let mut child = std::process::Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let mut out = String::new();
-    if let Some(mut so) = child.stdout.take() {
-        let _ = so.read_to_string(&mut out);
-    }
-    Some((status.success(), out.trim().to_string()))
+fn collect_account_views(reg: &Registry) -> Vec<AccountView> {
+    let infos = account::configured();
+    reg.all()
+        .iter()
+        .map(|st| account_view(st, infos.iter().find(|i| i.id == st.id)))
+        .collect()
 }
 
-/// True while `ncrs.service` is running or on its way back (a restart after a
-/// crash shows as `activating` during RestartSec): the mount is being kept for
-/// the next daemon, so the GUI should wait rather than declare it gone.
-fn ncrs_service_coming_back() -> bool {
-    matches!(
-        systemctl_user(&["is-active", NCRS_UNIT], Duration::from_secs(5)),
-        Some((_, ref state)) if matches!(state.as_str(), "active" | "activating" | "reloading" | "deactivating")
-    )
+/// The unit running `acct`'s daemon, for the log lines below.
+fn unit_of(acct: &AccountState) -> String {
+    acct.unit()
 }
 
-/// Start the ncrs daemon. Prefers the `ncrs.service` user unit (started on
-/// demand, never enabled): systemd then supervises the daemon, keeps its FUSE
-/// descriptor in the fd store and restarts it after a crash or a watchdog kill
-/// with the mount and programs' open files intact.
-///
-/// The unit runs the packaged /usr/bin/ncrs, so it is only used when that is
-/// the binary this GUI would run (a dev build next to the GUI spawns its own).
-/// Without a usable `systemctl --user` (no user manager, unit not installed)
-/// it falls back to a systemd-managed transient scope, then a bare child:
-/// both work, but a crash there ends the mount (ENOTCONN), as before.
-///
-/// `systemd-run --scope` execs directly into the target rather than forking a
-/// wrapper that lingers, so the `Child` a fallback returns always *is* the
-/// ncrs process itself. `systemd-run` exits almost immediately when the user
-/// session bus is unreachable (well before ncrs could open its IPC socket),
-/// which is detectable, unlike a spawn() failure — the D-Bus round-trip
-/// happens after the fork, so `Command::spawn()` alone cannot tell the two
-/// cases apart.
-fn spawn_ncrs_daemon(ncrs_bin: &std::path::Path) -> std::io::Result<DaemonStart> {
-    if ncrs_bin == std::path::Path::new(NCRS_UNIT_EXEC) {
-        match systemctl_user(&["start", NCRS_UNIT], Duration::from_secs(20)) {
-            Some((true, _)) => {
-                log::info!("started {} — systemd supervises the daemon (restart survival on)", NCRS_UNIT);
-                return Ok(DaemonStart::Service);
-            }
-            Some((false, _)) => log::warn!("systemctl --user start {} failed — restart survival is off for this session", NCRS_UNIT),
-            None => log::warn!("systemctl --user unavailable — restart survival is off for this session"),
-        }
-    } else {
-        log::info!("{} is not the packaged daemon — spawning it directly (restart survival is off)", ncrs_bin.display());
-    }
-    if let Ok(mut child) = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--collect", "--unit=ncrs", "--"])
-        .arg(ncrs_bin)
-        .spawn()
-    {
-        thread::sleep(Duration::from_millis(300));
-        match child.try_wait() {
-            Ok(None) => return Ok(DaemonStart::Child(child)), // still running — handed off cleanly
-            _ => log::warn!("systemd-run exited immediately — falling back to a plain spawn"),
-        }
-    } else {
-        log::info!("systemd-run unavailable — falling back to a plain spawn");
-    }
-    std::process::Command::new(ncrs_bin).spawn().map(DaemonStart::Child)
-}
-
-/// Grace while a supervised daemon restarts before the GUI shows Unmounted. A hung
-/// daemon still answers `is-active` as active until the watchdog kills it, and the mount
-/// survives that: up to ~45 s before its pings stop, WatchdogSec=90 after the last one,
-/// RestartSec=3, then a takeover that may take up to sd_watchdog's 180 s. Only while
-/// the unit is active or starting; a stopped or failed unit shows Unmounted at once.
-const SERVICE_RESTART_GRACE: Duration = Duration::from_secs(360);
-
-/// Called after ~6 s without the daemon: whether to keep waiting. Yes while
-/// `ncrs.service` is up or restarting, for up to [`SERVICE_RESTART_GRACE`]
+/// Called after ~6 s without the daemon: whether to keep waiting. Yes while the
+/// account's unit is up or restarting, for up to [`daemon::SERVICE_RESTART_GRACE`]
 /// counted from the first failed attempt.
-async fn keep_waiting_for_service(since: std::time::Instant) -> bool {
-    if since.elapsed() >= SERVICE_RESTART_GRACE {
+async fn keep_waiting_for_service(acct: &Acct, since: std::time::Instant) -> bool {
+    if since.elapsed() >= daemon::SERVICE_RESTART_GRACE {
         return false;
     }
-    let coming_back = tokio::task::spawn_blocking(ncrs_service_coming_back).await.unwrap_or(false);
+    let unit = unit_of(acct);
+    let coming_back = tokio::task::spawn_blocking({
+        let unit = unit.clone();
+        move || daemon::service_coming_back(&unit)
+    })
+    .await
+    .unwrap_or(false);
     if coming_back {
-        log::info!("ncrs daemon not answering, but {} is restarting — waiting", NCRS_UNIT);
+        log::info!("ncrs daemon not answering, but {} is restarting — waiting", unit);
     }
     coming_back
 }
@@ -234,112 +106,154 @@ fn close_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn get_sync_state(state: State<Arc<AppState>>) -> String {
-    match *state.sync_state.lock().unwrap() {
-        SyncState::Idle => "idle".into(),
-        SyncState::Syncing => "syncing".into(),
-        SyncState::Paused => "paused".into(),
-        SyncState::Unmounted => "unmounted".into(),
-        SyncState::Wiped => "wiped".into(),
-        SyncState::Error(ref e) => format!("error:{}", e),
-        SyncState::Degraded(ref r) => format!("degraded:{}", r),
-        SyncState::Offline => "offline".into(),
-    }
+fn get_sync_state(reg: Reg, account: Option<String>) -> Result<String, String> {
+    Ok(reg.resolve(account.as_deref())?.current_state().to_string())
 }
 
-// A plain `fusermount -u` fails with EBUSY while some process still has a
-// file open under the mount (e.g. LibreOffice keeping a document open). This
-// retries a few times — most such busy states (a lock file mid-release, a
-// save that just finished) clear within a second or two — but deliberately
-// never falls back to a lazy `-uz` detach: a lazy unmount frees the path
-// immediately even though it's still in use, so a *new* path-based write from
-// whatever still has it open (e.g. a save-as-temp-then-rename) lands straight
-// on the real underlying directory instead of erroring, bypassing ncrs
-// entirely. Returns true once a clean unmount succeeds, false if it's still
-// busy after retrying — callers must not force it silently.
-fn try_clean_unmount(mp: &str) -> bool {
-    const ATTEMPTS: u32 = 5;
-    for attempt in 0..ATTEMPTS {
-        let clean = std::process::Command::new("fusermount")
-            .args(["-u", mp])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if clean {
-            return true;
-        }
-        if attempt + 1 < ATTEMPTS {
-            log::info!("unmount {} busy, retrying ({}/{})", mp, attempt + 1, ATTEMPTS);
-            thread::sleep(Duration::from_millis(400));
-        }
-    }
-    log::warn!(
-        "unmount {} still busy after {} attempts — leaving it mounted rather than force-detaching",
-        mp, ATTEMPTS
-    );
-    false
-}
+/// Restart `acct`'s daemon so a changed config (mount path, …) takes effect.
+///
+/// A daemon running as the account's systemd unit is stopped and started again
+/// through systemd (a plain `restart` would keep the old mount in the fd store).
+/// One this GUI spawned as its own child is unmounted cleanly and respawned. An
+/// external daemon that is not a unit is only re-attached to, as before.
+async fn restart_account_impl(app: AppHandle, acct: Acct) -> Result<(), String> {
+    let unit = acct.unit();
+    let supervised = tokio::task::spawn_blocking({
+        let unit = unit.clone();
+        move || daemon::service_active(&unit)
+    })
+    .await
+    .unwrap_or(false);
 
-#[tauri::command]
-async fn remount(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    // If a FUSE mount is active, unmount it before restarting so a changed
-    // mount path (or any other saved config change) takes effect cleanly.
-    let needs_unmount = !state.attached.load(std::sync::atomic::Ordering::Relaxed)
-        && !matches!(
-            *state.sync_state.lock().unwrap(),
-            SyncState::Unmounted | SyncState::Error(_) | SyncState::Wiped
-        );
+    if supervised {
+        log::info!("restart {}: stopping {}", acct.id, unit);
+        let u = unit.clone();
+        tokio::task::spawn_blocking(move || daemon::stop_service(&u))
+            .await
+            .map_err(|e| e.to_string())??;
+        acct.attached.store(false, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        // If a FUSE mount is active, unmount it before restarting so a changed
+        // mount path (or any other saved config change) takes effect cleanly.
+        let needs_unmount = !acct.attached.load(std::sync::atomic::Ordering::Relaxed)
+            && !matches!(
+                *acct.sync_state.lock().unwrap(),
+                SyncState::Unmounted | SyncState::Error(_) | SyncState::Wiped
+            );
 
-    if needs_unmount {
-        let mp = state
-            .mount_options
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|o| o.mount_point.to_string_lossy().into_owned());
+        if needs_unmount {
+            let mp = acct
+                .mount_options
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|o| o.mount_point.to_string_lossy().into_owned());
 
-        if let Some(mp) = mp {
-            log::info!("remount: unmounting {} before restart", mp);
-            let mp2 = mp.clone();
-            let clean = tokio::task::spawn_blocking(move || try_clean_unmount(&mp2))
-                .await
-                .unwrap_or(false);
-            if !clean {
-                let msg = format!(
-                    "{} is still in use by another program — close whatever has a file open there and try again",
-                    mp
-                );
-                *state.sync_state.lock().unwrap() = SyncState::Error(msg.clone());
-                app.emit("sync-state-changed", format!("error:{}", msg)).ok();
-                return Err(msg);
-            }
-            // Wait for the FUSE thread to register the unmount (up to 5 s).
-            for _ in 0..50 {
-                if matches!(
-                    *state.sync_state.lock().unwrap(),
-                    SyncState::Unmounted | SyncState::Error(_)
-                ) {
-                    break;
+            if let Some(mp) = mp {
+                log::info!("restart {}: unmounting {} before restart", acct.id, mp);
+                let mp2 = mp.clone();
+                let clean = tokio::task::spawn_blocking(move || try_clean_unmount(&mp2))
+                    .await
+                    .unwrap_or(false);
+                if !clean {
+                    let msg = format!(
+                        "{} is still in use by another program — close whatever has a file open there and try again",
+                        mp
+                    );
+                    set_state(&app, &acct, SyncState::Error(msg.clone()));
+                    return Err(msg);
                 }
-                sleep(Duration::from_millis(100)).await;
+                // Wait for the FUSE thread to register the unmount (up to 5 s).
+                for _ in 0..50 {
+                    if matches!(
+                        *acct.sync_state.lock().unwrap(),
+                        SyncState::Unmounted | SyncState::Error(_)
+                    ) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
             }
         }
     }
 
-    *state.sync_state.lock().unwrap() = SyncState::Idle;
-    state.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-    app.emit("sync-state-changed", "idle").ok();
-    let s = (*state).clone();
-    spawn(start_ncfs_daemon(app, s));
+    begin_start(&app, &acct);
     Ok(())
 }
 
+/// Shows the account as starting and (re)attaches to its daemon, starting one if none runs.
+fn begin_start(app: &AppHandle, acct: &Acct) {
+    *acct.sync_state.lock().unwrap() = SyncState::Idle;
+    acct.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    emit_state(app, acct, "idle");
+    spawn(start_ncfs_daemon(app.clone(), acct.clone()));
+}
+
 #[tauri::command]
-async fn logout(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn remount(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    restart_account_impl(app, reg.resolve(account.as_deref())?).await
+}
+
+/// Restart one account's daemon (same as `remount`; the name the account UI uses).
+#[tauri::command]
+async fn restart_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    restart_account_impl(app, reg.resolve(account.as_deref())?).await
+}
+
+/// Start one account's daemon, or attach to it when it already runs. Idempotent.
+#[tauri::command]
+async fn start_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    let acct = reg.resolve(account.as_deref())?;
+    begin_start(&app, &acct);
+    Ok(())
+}
+
+/// Stop one account's daemon and unmount it cleanly; no other account is touched.
+/// Refuses (and leaves it mounted) while a program still has files open there.
+#[tauri::command]
+async fn stop_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    let acct = reg.resolve(account.as_deref())?;
+    stop_daemon(&acct).await?;
+    acct.next_generation(); // ends this account's attach loops
+    set_state(&app, &acct, SyncState::Unmounted);
+    Ok(())
+}
+
+/// Brings `acct`'s daemon down: its systemd unit when that is what runs it, otherwise a
+/// clean unmount (the daemon exits when its mount goes). Never a lazy detach.
+async fn stop_daemon(acct: &Acct) -> Result<(), String> {
+    let unit = acct.unit();
+    let stopped = tokio::task::spawn_blocking(move || daemon::stop_service(&unit))
+        .await
+        .map_err(|e| e.to_string())??;
+    if stopped {
+        return Ok(());
+    }
+    let mp = acct
+        .mount_options
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|o| o.mount_point.to_string_lossy().into_owned());
+    let Some(mp) = mp else { return Ok(()) };
+    let clean = tokio::task::spawn_blocking(move || !daemon::is_fuse_mounted(&mp) || try_clean_unmount(&mp)).await.unwrap_or(false);
+    if clean {
+        Ok(())
+    } else {
+        Err("The mount is still in use by another program — close whatever has a file open there and try again".into())
+    }
+}
+
+#[tauri::command]
+async fn logout(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    let state = reg.resolve(account.as_deref())?;
     // Remove stored credentials so the next startup shows the login view.
-    if let Ok(opts) = ncrs_core::config::load_config() {
-        let base_url = ncrs_core::notifications::base_url(&opts.url);
-        nc_gnome_integration::clear_credentials(&base_url);
+    if let Ok(opts) = accounts::load_config_for(&state.id) {
+        // The GNOME-integration plugin holds one set of credentials (the primary's).
+        if state.id.is_primary() {
+            let base_url = ncrs_core::notifications::base_url(&opts.url);
+            nc_gnome_integration::clear_credentials(&base_url);
+        }
         if let Some(user) = opts.username.as_deref() {
             if let Err(e) = ncrs_core::config::delete_password_from_keyring(user, &opts.url) {
                 log::warn!("logout: keyring delete: {}", e);
@@ -350,7 +264,8 @@ async fn logout(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), S
     *state.mount_options.lock().unwrap() = None;
     *state.sync_state.lock().unwrap() = SyncState::Unmounted;
     *state.auth_error.lock().unwrap() = None;
-    app.emit("auth-cleared", ()).ok();
+    refresh_tray(&app);
+    emit_for(&app, &state, "auth-cleared", ());
     Ok(())
 }
 
@@ -366,7 +281,8 @@ pub struct UserInfo {
 }
 
 #[tauri::command]
-async fn get_user_info(state: State<'_, Arc<AppState>>) -> Result<Option<UserInfo>, ()> {
+async fn get_user_info(reg: Reg<'_>, account: Option<String>) -> Result<Option<UserInfo>, String> {
+    let state = reg.resolve(account.as_deref())?;
     let Some((username, base, server_url, mount_point, creds)) = ({
         let opts = state.mount_options.lock().unwrap();
         opts.as_ref().map(|o| {
@@ -404,7 +320,8 @@ async fn get_user_info(state: State<'_, Arc<AppState>>) -> Result<Option<UserInf
 }
 
 #[tauri::command]
-async fn get_nc_theme(state: State<'_, Arc<AppState>>) -> Result<Option<ncrs_core::login_flow::ThemeColors>, ()> {
+async fn get_nc_theme(reg: Reg<'_>, account: Option<String>) -> Result<Option<ncrs_core::login_flow::ThemeColors>, String> {
+    let state = reg.resolve(account.as_deref())?;
     let url = state.mount_options.lock().unwrap().as_ref().map(|o| o.url.clone());
     let Some(url) = url else { return Ok(None) };
     Ok(tokio::task::spawn_blocking(move || ncrs_core::login_flow::fetch_server_theme(&url))
@@ -413,7 +330,8 @@ async fn get_nc_theme(state: State<'_, Arc<AppState>>) -> Result<Option<ncrs_cor
 }
 
 #[tauri::command]
-fn open_mount_folder(state: State<Arc<AppState>>, app: AppHandle) {
+fn open_mount_folder(reg: Reg, account: Option<String>, app: AppHandle) -> Result<(), String> {
+    let state = reg.resolve(account.as_deref())?;
     let mount = {
         let opts = state.mount_options.lock().unwrap();
         opts.as_ref().map(|o| o.mount_point.clone())
@@ -423,15 +341,17 @@ fn open_mount_folder(state: State<Arc<AppState>>, app: AppHandle) {
             .open_path(path.to_string_lossy().as_ref(), None::<&str>)
             .ok();
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn get_notifications(state: State<Arc<AppState>>) -> Vec<NcNotification> {
-    state.notifications.lock().unwrap().clone()
+fn get_notifications(reg: Reg, account: Option<String>) -> Result<Vec<NcNotification>, String> {
+    Ok(reg.resolve(account.as_deref())?.notifications.lock().unwrap().clone())
 }
 
 #[tauri::command]
-fn dismiss_notification(state: State<Arc<AppState>>, id: u64) {
+fn dismiss_notification(reg: Reg, account: Option<String>, id: u64) -> Result<(), String> {
+    let state = reg.resolve(account.as_deref())?;
     let opts = {
         let g = state.mount_options.lock().unwrap();
         g.clone()
@@ -441,7 +361,7 @@ fn dismiss_notification(state: State<Arc<AppState>>, id: u64) {
         let base = ncrs_core::notifications::base_url(&opts.url);
         let creds = match opts.credentials() {
             Ok(c) => c,
-            Err(e) => { log::warn!("dismiss notification: {}", e); return; }
+            Err(e) => { log::warn!("dismiss notification: {}", e); return Ok(()); }
         };
         let http3 = ncrs_core::http3_effective(&opts);
         thread::spawn(move || {
@@ -452,6 +372,7 @@ fn dismiss_notification(state: State<Arc<AppState>>, id: u64) {
             }
         });
     }
+    Ok(())
 }
 
 /// Schemes `open_link` will hand to the desktop's URL handler.
@@ -503,57 +424,64 @@ fn reveal_in_file_manager(path: String, app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_errors(state: State<Arc<AppState>>) -> Vec<SyncError> {
-    state.error_log.lock().unwrap().iter().cloned().collect()
+fn get_errors(reg: Reg, account: Option<String>) -> Result<Vec<SyncError>, String> {
+    Ok(reg.resolve(account.as_deref())?.error_log.lock().unwrap().iter().cloned().collect())
 }
 
 #[tauri::command]
-fn clear_errors(state: State<Arc<AppState>>) {
-    state.error_log.lock().unwrap().clear();
+fn clear_errors(reg: Reg, account: Option<String>) -> Result<(), String> {
+    reg.resolve(account.as_deref())?.error_log.lock().unwrap().clear();
+    Ok(())
 }
 
 #[tauri::command]
-fn dismiss_error(state: State<Arc<AppState>>, timestamp_ms: u64) {
-    state.error_log.lock().unwrap().retain(|e| e.timestamp_ms != timestamp_ms);
+fn dismiss_error(reg: Reg, account: Option<String>, timestamp_ms: u64) -> Result<(), String> {
+    reg.resolve(account.as_deref())?.error_log.lock().unwrap().retain(|e| e.timestamp_ms != timestamp_ms);
+    Ok(())
 }
 
 #[tauri::command]
-fn get_transfers(state: State<Arc<AppState>>) -> Vec<TransferProgress> {
-    state.transfer_map.lock().unwrap().values().cloned().collect()
+fn get_transfers(reg: Reg, account: Option<String>) -> Result<Vec<TransferProgress>, String> {
+    Ok(reg.resolve(account.as_deref())?.transfer_map.lock().unwrap().values().cloned().collect())
 }
 
 #[tauri::command]
-fn get_pending_mutations(state: State<Arc<AppState>>) -> Vec<JournalEntry> {
-    state.journal.lock().unwrap().entries().iter().cloned().collect()
+fn get_pending_mutations(reg: Reg, account: Option<String>) -> Result<Vec<JournalEntry>, String> {
+    Ok(reg.resolve(account.as_deref())?.journal.lock().unwrap().entries().iter().cloned().collect())
 }
 
 #[tauri::command]
-fn get_conflicts(state: State<Arc<AppState>>) -> Vec<ConflictRecord> {
-    state.journal.lock().unwrap().unresolved_conflicts().into_iter().cloned().collect()
+fn get_conflicts(reg: Reg, account: Option<String>) -> Result<Vec<ConflictRecord>, String> {
+    Ok(reg.resolve(account.as_deref())?.journal.lock().unwrap().unresolved_conflicts().into_iter().cloned().collect())
 }
 
 // The daemon owns (and persists) the conflicts; this app only mirrors them over IPC, so
 // resolving must reach the daemon or the next poll brings the conflict straight back.
 #[tauri::command]
-async fn resolve_conflict(state: State<'_, Arc<AppState>>, id: u64) -> Result<(), ()> {
+async fn resolve_conflict(reg: Reg<'_>, account: Option<String>, id: u64) -> Result<(), String> {
+    let state = reg.resolve(account.as_deref())?;
     state.journal.lock().unwrap().resolve_conflict(id);
     let verb = format!("RESOLVE_CONFLICT {}", id);
-    let _ = tokio::task::spawn_blocking(move || ipc_request(&[&verb])).await;
+    let sock = state.socket();
+    let _ = tokio::task::spawn_blocking(move || ipc_request(&sock, &[&verb])).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn clear_conflicts(state: State<'_, Arc<AppState>>) -> Result<(), ()> {
+async fn clear_conflicts(reg: Reg<'_>, account: Option<String>) -> Result<(), String> {
+    let state = reg.resolve(account.as_deref())?;
     state.journal.lock().unwrap().resolve_all_conflicts();
-    let _ = tokio::task::spawn_blocking(|| ipc_request(&["RESOLVE_ALL_CONFLICTS"])).await;
+    let sock = state.socket();
+    let _ = tokio::task::spawn_blocking(move || ipc_request(&sock, &["RESOLVE_ALL_CONFLICTS"])).await;
     Ok(())
 }
 
 /// Drop every locally cached file copy (except files with a pending upload) so
 /// reads re-download fresh content. Returns the number of files cleared.
 #[tauri::command]
-async fn purge_cache() -> Result<u64, String> {
-    tokio::task::spawn_blocking(|| match ipc_request(&["PURGE_CACHE"]) {
+async fn purge_cache(reg: Reg<'_>, account: Option<String>) -> Result<u64, String> {
+    let sock = reg.resolve(account.as_deref())?.socket();
+    tokio::task::spawn_blocking(move || match ipc_request(&sock, &["PURGE_CACHE"]) {
         Some(replies) => {
             let r = replies.first().map(String::as_str).unwrap_or("");
             if let Some(n) = r.strip_prefix("ok:") {
@@ -571,9 +499,9 @@ async fn purge_cache() -> Result<u64, String> {
 }
 
 #[tauri::command]
-async fn get_storage_stats() -> Result<StorageStats, String> {
-    tokio::task::spawn_blocking(|| {
-        let sock = ncrs_core::ipc::socket_path();
+async fn get_storage_stats(reg: Reg<'_>, account: Option<String>) -> Result<StorageStats, String> {
+    let sock = reg.resolve(account.as_deref())?.socket();
+    tokio::task::spawn_blocking(move || {
         let stream = std::os::unix::net::UnixStream::connect(&sock)
             .map_err(|e| format!("ipc connect: {}", e))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
@@ -591,9 +519,11 @@ async fn get_storage_stats() -> Result<StorageStats, String> {
 
 #[tauri::command]
 async fn fetch_search_providers(
-    state: State<'_, Arc<AppState>>,
+    reg: Reg<'_>,
+    account: Option<String>,
 ) -> Result<Vec<SearchProvider>, String> {
-    let opts = state
+    let opts = reg
+        .resolve(account.as_deref())?
         .mount_options
         .lock()
         .unwrap()
@@ -612,11 +542,13 @@ async fn fetch_search_providers(
 
 #[tauri::command]
 async fn search_nextcloud(
-    state: State<'_, Arc<AppState>>,
+    reg: Reg<'_>,
+    account: Option<String>,
     term: String,
     provider_ids: Vec<String>,
 ) -> Result<Vec<SearchResultGroup>, String> {
-    let opts = state
+    let opts = reg
+        .resolve(account.as_deref())?
         .mount_options
         .lock()
         .unwrap()
@@ -715,11 +647,140 @@ async fn search_nextcloud(
     Ok(groups)
 }
 
+/// The plugins (Passwords, GNOME integration) hold one set of credentials for one
+/// user, so they are inherently per-user and stay primary-only: they are wired to the
+/// primary account in `start_ncfs_daemon` and ignore the account switcher.
 #[tauri::command]
 fn get_plugin_metas() -> Vec<ncrs_plugin::PluginMeta> {
     let metas = plugins::all_metas();
     log::info!("get_plugin_metas: returning {} plugin(s): {:?}", metas.len(), metas.iter().map(|m| &m.id).collect::<Vec<_>>());
     metas
+}
+
+// ── Account commands ──────────────────────────────────────────────────────────
+
+/// Every account the GUI knows, primary first, with its current state.
+#[tauri::command]
+async fn list_accounts(reg: Reg<'_>) -> Result<Vec<AccountView>, String> {
+    let reg = reg.inner().clone();
+    tokio::task::spawn_blocking(move || collect_account_views(&reg))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A free local folder for a new account: `~/Nextcloud-<id>` (or `-2`, …).
+#[tauri::command]
+async fn suggest_mount_point(id: String) -> Result<String, String> {
+    let id = AccountId::parse(id.trim())?;
+    tokio::task::spawn_blocking(move || suggest_mount_point_for(&id).to_string_lossy().into_owned())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn suggest_mount_point_for(id: &AccountId) -> std::path::PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/home"));
+    if id.is_primary() {
+        // Not stat'ed: it may be a live mount, and a hung one would hang the stat.
+        return home.join("Nextcloud");
+    }
+    let taken: Vec<std::path::PathBuf> = account::configured().into_iter().filter_map(|a| a.mount_point).collect();
+    accounts::suggest_mount_point(id, &home, &taken, |p| p.exists())
+}
+
+/// Starts adding a secondary account: validates the id, folder and server, opens the
+/// browser for the Nextcloud login flow and returns the login URL. When the user
+/// approves, `accounts/<id>.yaml` is written (0600), the app password goes to the
+/// keyring, `accounts-changed` and `login-complete` fire and the account's daemon starts.
+#[tauri::command]
+async fn add_account(
+    id: String,
+    server_url: String,
+    mount_point: Option<String>,
+    app: AppHandle,
+    reg: Reg<'_>,
+) -> Result<String, String> {
+    let id = AccountId::parse(id.trim())?;
+    if id.is_primary() {
+        return Err("'default' is the primary account — choose another name".into());
+    }
+    if account::config_path_for(&id).exists() {
+        return Err(format!("an account named '{}' already exists", id));
+    }
+    begin_login(app, reg.inner().clone(), id, true, server_url, mount_point).await
+}
+
+/// Removes a secondary account: stops its daemon, unmounts it cleanly, deletes its
+/// config file and keyring entry. Touches nothing of any other account. Its cache
+/// is kept unless `delete_cache` is true. Refuses (changing nothing) while a program
+/// still has files open on its mount.
+#[tauri::command]
+async fn remove_account(
+    app: AppHandle,
+    reg: Reg<'_>,
+    account: String,
+    delete_cache: Option<bool>,
+) -> Result<(), String> {
+    let id = AccountId::parse(account.trim())?;
+    if id.is_primary() {
+        return Err("the primary account cannot be removed here".into());
+    }
+    let acct = reg.get(id.as_str()).ok_or_else(|| format!("unknown account '{}'", id))?;
+    let cfg_path = accounts::removable_config_path(&id)?;
+
+    // What the cleanup needs, read before the config goes away.
+    let (url, username, mount_point) = tokio::task::spawn_blocking({
+        let p = cfg_path.clone();
+        move || {
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            (
+                accounts::config_scalar(&text, "url"),
+                accounts::config_scalar(&text, "username"),
+                accounts::config_scalar(&text, "mount_point"),
+            )
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Stop first: if the mount is busy nothing has been deleted and the account stays as it was.
+    stop_daemon(&acct).await?;
+    acct.next_generation();
+    acct.removed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let wipe_cache = delete_cache.unwrap_or(false);
+    let removed_id = id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let (Some(user), Some(url)) = (username.as_deref(), url.as_deref()) {
+            if let Err(e) = ncrs_core::config::delete_password_from_keyring(user, url) {
+                log::warn!("remove {}: keyring delete: {}", removed_id, e);
+            }
+        }
+        if cfg_path.exists() {
+            std::fs::remove_file(&cfg_path).map_err(|e| format!("delete {}: {}", cfg_path.display(), e))?;
+        }
+        if wipe_cache {
+            if let (Some(url), Some(root)) = (url.as_deref(), dirs::cache_dir()) {
+                if let Some(dir) = accounts::cache_dir_for_url(&root, url) {
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        log::warn!("remove {}: cache {}: {}", removed_id, dir.display(), e);
+                    }
+                }
+            }
+        }
+        // Best effort, and only an empty, unmounted directory: refuses anything else.
+        if let Some(mp) = mount_point.as_deref() {
+            if !daemon::is_fuse_mounted(mp) {
+                let _ = std::fs::remove_dir(mp);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    reg.remove(&id);
+    emit_accounts(&app);
+    Ok(())
 }
 
 // ── Login flow commands ───────────────────────────────────────────────────────
@@ -731,8 +792,9 @@ pub struct ConfigStatus {
 }
 
 #[tauri::command]
-fn get_config_status() -> ConfigStatus {
-    match ncrs_core::config::load_config() {
+fn get_config_status(reg: Reg, account: Option<String>) -> Result<ConfigStatus, String> {
+    let acct = reg.resolve(account.as_deref())?;
+    Ok(match accounts::load_config_for(&acct.id) {
         Ok(opts) => {
             if opts.credentials().is_err() {
                 let server = ncrs_core::notifications::base_url(&opts.url);
@@ -742,20 +804,35 @@ fn get_config_status() -> ConfigStatus {
             }
         }
         Err(_) => ConfigStatus { needs_login: true, server_url: None },
-    }
+    })
 }
 
 #[tauri::command]
-fn get_config_values() -> ncrs_core::config::ConfigSettings {
-    match ncrs_core::config::load_config() {
+fn get_config_values(reg: Reg, account: Option<String>) -> Result<ncrs_core::config::ConfigSettings, String> {
+    let acct = reg.resolve(account.as_deref())?;
+    Ok(match accounts::load_config_for(&acct.id) {
         Ok(opts) => ncrs_core::config::config_settings_from_opts(&opts),
         Err(_) => ncrs_core::config::ConfigSettings::default(),
+    })
+}
+
+/// Writes the settings panel's fields into the account's own config file. The primary
+/// goes through core's rewriter exactly as before (it writes the process's own
+/// account, which in the GUI is always the primary); a secondary uses
+/// [`accounts::save_settings_at`], because core's has no way to name another file.
+fn save_settings_for(id: &AccountId, values: &ncrs_core::config::ConfigSettings) -> Result<(), String> {
+    if id.is_primary() {
+        ncrs_core::config::rewrite_config_settings(values)
+    } else {
+        accounts::save_settings_at(&account::config_path_for(id), values)
     }
 }
 
 #[tauri::command]
-fn save_config_values(values: ncrs_core::config::ConfigSettings) -> Result<(), String> {
-    ncrs_core::config::rewrite_config_settings(&values)?;
+fn save_config_values(reg: Reg, account: Option<String>, values: ncrs_core::config::ConfigSettings) -> Result<(), String> {
+    let acct = reg.resolve(account.as_deref())?;
+    save_settings_for(&acct.id, &values)?;
+    let sock = acct.socket();
     // The walker limit, the streamed-upload settings and server locks apply live;
     // everything else takes effect on remount.
     let limit = format!(
@@ -772,7 +849,7 @@ fn save_config_values(values: ncrs_core::config::ConfigSettings) -> Result<(), S
     let locks = format!("SERVER_LOCKS {}", if values.honor_server_locks { "on" } else { "off" });
     let app_locks = format!("APP_LOCKS {}", if values.app_lock_files { "on" } else { "off" });
     for verb in [limit, stream, locks, app_locks] {
-        if ipc_request(&[verb.as_str()]).is_none() {
+        if ipc_request(&sock, &[verb.as_str()]).is_none() {
             log::debug!("{} saved; no daemon to forward it to right now", verb);
         }
     }
@@ -784,16 +861,17 @@ fn save_config_values(values: ncrs_core::config::ConfigSettings) -> Result<(), S
 /// currently running — attached or embedded in this process, the IPC socket
 /// exists either way — forwards it immediately over IPC.
 #[tauri::command]
-fn set_passthrough_enabled(enabled: bool) -> Result<(), String> {
-    let mut settings = ncrs_core::config::load_config()
+fn set_passthrough_enabled(reg: Reg, account: Option<String>, enabled: bool) -> Result<(), String> {
+    let acct = reg.resolve(account.as_deref())?;
+    let mut settings = accounts::load_config_for(&acct.id)
         .map(|opts| ncrs_core::config::config_settings_from_opts(&opts))
         .unwrap_or_default();
     settings.fuse_passthrough = enabled;
-    ncrs_core::config::rewrite_config_settings(&settings)?;
+    save_settings_for(&acct.id, &settings)?;
 
     let verb = if enabled { "PASSTHROUGH_ON" } else { "PASSTHROUGH_OFF" };
-    if ipc_request(&[verb]).is_none() {
-        log::warn!("could not forward {} to daemon (not running?)", verb);
+    if ipc_request(&acct.socket(), &[verb]).is_none() {
+        log::warn!("could not forward {} to the {} daemon (not running?)", verb, acct.id);
     }
     Ok(())
 }
@@ -802,13 +880,15 @@ fn set_passthrough_enabled(enabled: bool) -> Result<(), String> {
 /// passthrough open has actually succeeded this session), joined with ':'.
 /// None when no daemon is currently reachable over IPC.
 #[tauri::command]
-fn get_passthrough_status() -> Option<String> {
-    ipc_request(&["PASSTHROUGH_STATUS"]).and_then(|r| r.into_iter().next())
+fn get_passthrough_status(reg: Reg, account: Option<String>) -> Result<Option<String>, String> {
+    let acct = reg.resolve(account.as_deref())?;
+    Ok(ipc_request(&acct.socket(), &["PASSTHROUGH_STATUS"]).and_then(|r| r.into_iter().next()))
 }
 
 /// One file-browser profile as reported by the service's `INTEGRATIONS` verb.
 /// The service owns detection and every side effect; the GUI only lists
-/// profiles and flips their mode.
+/// profiles and flips their mode. (Desktop integration is machine-wide state, so
+/// every account's daemon reports the same list.)
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
 pub struct Integration {
     pub id: String,
@@ -839,8 +919,9 @@ pub struct Integration {
 /// `INTEGRATIONS` verb (it replies `unknown`), so the UI can ask for an update
 /// instead of showing an error.
 #[tauri::command]
-async fn list_integrations() -> Result<Option<Vec<Integration>>, String> {
-    tokio::task::spawn_blocking(|| match ipc_request(&["INTEGRATIONS"]) {
+async fn list_integrations(reg: Reg<'_>, account: Option<String>) -> Result<Option<Vec<Integration>>, String> {
+    let sock = reg.resolve(account.as_deref())?.socket();
+    tokio::task::spawn_blocking(move || match ipc_request(&sock, &["INTEGRATIONS"]) {
         Some(replies) => {
             let r = replies.first().map(String::as_str).unwrap_or("");
             if r == "unknown" {
@@ -859,7 +940,7 @@ async fn list_integrations() -> Result<Option<Vec<Integration>>, String> {
 
 /// Set a profile's mode: "on"/"off" override detection, "auto" follows it.
 #[tauri::command]
-async fn set_integration(id: String, mode: String) -> Result<(), String> {
+async fn set_integration(reg: Reg<'_>, account: Option<String>, id: String, mode: String) -> Result<(), String> {
     if !matches!(mode.as_str(), "on" | "off" | "auto") {
         return Err(format!("invalid mode: {}", mode));
     }
@@ -867,8 +948,9 @@ async fn set_integration(id: String, mode: String) -> Result<(), String> {
     if id.is_empty() || id.contains(char::is_whitespace) {
         return Err(format!("invalid profile id: {:?}", id));
     }
+    let sock = reg.resolve(account.as_deref())?.socket();
     tokio::task::spawn_blocking(move || {
-        match ipc_request(&[&format!("INTEGRATION_SET {} {}", id, mode)]) {
+        match ipc_request(&sock, &[&format!("INTEGRATION_SET {} {}", id, mode)]) {
             Some(replies) => {
                 let r = replies.first().map(String::as_str).unwrap_or("");
                 if r == "ok" {
@@ -895,22 +977,44 @@ fn get_app_version() -> String {
 
 #[derive(serde::Serialize, Clone)]
 pub struct LoginComplete {
+    pub account: String,
     pub server: String,
     pub login_name: String,
 }
 
-/// Initialise the Nextcloud Login Flow v2, open the browser, and start a
-/// background poll loop. Returns the login URL so the frontend can show a
-/// fallback link in case the browser didn't open.
+/// Initialise the Nextcloud Login Flow v2 for an existing account (the primary by
+/// default), open the browser, and start a background poll loop. Returns the login
+/// URL so the frontend can show a fallback link in case the browser didn't open.
 #[tauri::command]
 async fn start_login_flow(
     server_url: String,
     mount_point: Option<String>,
+    account: Option<String>,
     app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+    reg: Reg<'_>,
+) -> Result<String, String> {
+    let id = accounts::account_arg(account.as_deref())?;
+    begin_login(app, reg.inner().clone(), id, false, server_url, mount_point).await
+}
+
+/// Stops waiting for the browser to approve a login (the form's Cancel button).
+#[tauri::command]
+fn cancel_login_flow(reg: Reg) {
+    reg.login_flow_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The shared login flow behind `start_login_flow` (sign in / re-login of `id`) and
+/// `add_account` (`adding`: `id` is a new secondary account).
+async fn begin_login(
+    app: AppHandle,
+    reg: Arc<Registry>,
+    id: AccountId,
+    adding: bool,
+    server_url: String,
+    mount_point: Option<String>,
 ) -> Result<String, String> {
     // Cancel any previous poll that might still be running.
-    state.login_flow_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    reg.login_flow_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let server = server_url.trim().trim_end_matches('/').to_string();
     if server.is_empty() {
@@ -928,12 +1032,27 @@ async fn start_login_flow(
             }
             mp
         }
+        None if adding => {
+            let i = id.clone();
+            tokio::task::spawn_blocking(move || suggest_mount_point_for(&i).to_string_lossy().into_owned())
+                .await
+                .map_err(|e| e.to_string())?
+        }
         // No folder sent but none configured either (the form sent before it
         // learned it should show the field): refuse rather than write an
         // empty mount_point the daemon can't use.
-        None => configured_mount_point()
+        None => configured_mount_point(&id)
             .ok_or_else(|| "Choose a local folder for your files first".to_string())?,
     };
+
+    // Before the browser opens: another account must not already use (or nest
+    // with) this folder. The server URL is checked once the login names the user.
+    tokio::task::spawn_blocking({
+        let (i, mp) = (id.clone(), mount_point.clone());
+        move || account::ensure_isolated(&i, std::path::Path::new(&mp), "")
+    })
+    .await
+    .map_err(|e| format!("task error: {}", e))??;
 
     let init = tokio::task::spawn_blocking({
         let s = server.clone();
@@ -952,14 +1071,16 @@ async fn start_login_flow(
     let poll_token = init.poll_token.clone();
 
     // Reset cancel flag for the new loop.
-    state.login_flow_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    let cancel = state.login_flow_cancel.clone();
-    let state_clone = (*state).clone();
+    reg.login_flow_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let cancel = reg.login_flow_cancel.clone();
 
     spawn(async move {
         const POLL_INTERVAL_SECS: u64 = 2;
         const TIMEOUT_SECS: u64 = 300; // 5 minutes
         let max_iters = TIMEOUT_SECS / POLL_INTERVAL_SECS;
+        let fail = |app: &AppHandle, msg: String| {
+            app.emit("login-error", AccountEvent { account: id.to_string(), payload: msg }).ok();
+        };
 
         for _ in 0..max_iters {
             sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
@@ -977,31 +1098,52 @@ async fn start_login_flow(
 
             match result {
                 Ok(Ok(Some(creds))) => {
-                    log::info!("login flow succeeded for {}", creds.login_name);
+                    log::info!("login flow succeeded for {} ({})", creds.login_name, id);
 
                     if let Err(e) = ncrs_core::login_flow::validate_login_server(&creds.server, &server) {
                         log::error!("refusing login: {}", e);
-                        app.emit("login-error", e).ok();
+                        fail(&app, e);
                         return;
                     }
 
-                    if let Err(e) = write_config_from_login(&creds, &mount_point) {
+                    // The cache dir follows the server URL, so two accounts on the same
+                    // URL would share one: refused here, before anything is stored.
+                    let webdav = ncrs_core::login_flow::webdav_url(&creds.server, &creds.login_name);
+                    let isolated = tokio::task::spawn_blocking({
+                        let (i, mp) = (id.clone(), mount_point.clone());
+                        move || account::ensure_isolated(&i, std::path::Path::new(&mp), &webdav)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    if let Err(e) = isolated {
+                        log::error!("refusing login: {}", e);
+                        fail(&app, e);
+                        return;
+                    }
+
+                    if let Err(e) = write_config_from_login(&id, &creds, &mount_point) {
                         log::error!("failed to write config after login: {}", e);
-                        app.emit("login-error", e).ok();
+                        fail(&app, e);
                         return;
                     }
 
+                    let acct = reg.ensure(&id);
+                    emit_accounts(&app);
                     app.emit(
                         "login-complete",
-                        LoginComplete {
-                            server: creds.server.clone(),
-                            login_name: creds.login_name.clone(),
+                        AccountEvent {
+                            account: id.to_string(),
+                            payload: LoginComplete {
+                                account: id.to_string(),
+                                server: creds.server.clone(),
+                                login_name: creds.login_name.clone(),
+                            },
                         },
                     )
                     .ok();
 
                     // Start the mount/daemon now that credentials are saved.
-                    let _ = spawn(start_ncfs_daemon(app.clone(), state_clone));
+                    let _ = spawn(start_ncfs_daemon(app.clone(), acct));
                     return;
                 }
                 Ok(Ok(None)) => {} // Not authorised yet, keep polling.
@@ -1017,7 +1159,7 @@ async fn start_login_flow(
         }
 
         log::warn!("login flow timed out after {} seconds", TIMEOUT_SECS);
-        app.emit("login-error", "Login timed out. Please try again.").ok();
+        fail(&app, "Login timed out. Please try again.".into());
     });
 
     Ok(login_url)
@@ -1032,26 +1174,30 @@ async fn path_exists(path: String) -> bool {
         .unwrap_or(false)
 }
 
-fn configured_mount_point() -> Option<String> {
-    ncrs_core::config::load_config()
+fn configured_mount_point(id: &AccountId) -> Option<String> {
+    accounts::load_config_for(id)
         .ok()
         .map(|o| o.mount_point.to_string_lossy().into_owned())
         .filter(|mp| !mp.is_empty())
 }
 
 /// The folder field for the sign-in form: None when a mount point is already
-/// configured (a re-login keeps it), else the suggested ~/Nextcloud. The form
-/// refuses a folder that already exists — it may be another sync client's
-/// (the official Nextcloud client also defaults to ~/Nextcloud).
+/// configured (a re-login keeps it), else the suggested folder (`~/Nextcloud`, or
+/// `~/Nextcloud-<id>` for a secondary). The form refuses a folder that already
+/// exists — it may be another sync client's (the official Nextcloud client also
+/// defaults to ~/Nextcloud).
 #[tauri::command]
-fn setup_mount_point() -> Option<String> {
-    match configured_mount_point() {
+fn setup_mount_point(reg: Reg, account: Option<String>) -> Result<Option<String>, String> {
+    let acct = reg.resolve(account.as_deref())?;
+    Ok(match configured_mount_point(&acct.id) {
         Some(_) => None,
-        None => Some(ncrs_core::config::ConfigSettings::default().mount_point),
-    }
+        None if acct.id.is_primary() => Some(ncrs_core::config::ConfigSettings::default().mount_point),
+        None => Some(suggest_mount_point_for(&acct.id).to_string_lossy().into_owned()),
+    })
 }
 
 fn write_config_from_login(
+    id: &AccountId,
     creds: &ncrs_core::login_flow::LoginResult,
     mount_point: &str,
 ) -> Result<(), String> {
@@ -1064,29 +1210,11 @@ fn write_config_from_login(
         &creds.app_password,
     )?;
 
-    // No password field — credentials live in the keyring.
-    let config = format!(
-        "# ncRS Desktop configuration\n\
-         url: \"{}\"\n\
-         username: \"{}\"\n\
-         mount_point: {:?}\n\
-         user: \"{}\"\n",
-        webdav_url,
-        creds.login_name,
-        mount_point,
-        creds.login_name,
-    );
-
-    let config_path = ncrs_core::config::config_path();
-    if let Some(dir) = config_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create config dir: {}", e))?;
-    }
-    // Owner-only, and via the shared helper rather than a local `fs::write`:
-    // this file names the server and account, and the previous version created
-    // it world-readable and then only *warned* about it.
-    ncrs_core::config::write_private(&config_path, config.as_bytes())
-        .map_err(|e| format!("write config: {}", e))?;
-    log::info!("config written to {}", config_path.display());
+    // No password field — credentials live in the keyring. Owner-only, via the shared
+    // helper rather than a local `fs::write`: this file names the server and account.
+    let path = account::config_path_for(id);
+    accounts::write_account_config(&path, &accounts::login_config_text(&webdav_url, &creds.login_name, mount_point))?;
+    log::info!("config written to {}", path.display());
     Ok(())
 }
 
@@ -1155,10 +1283,10 @@ fn extract_dir_param(url: &str) -> Option<String> {
 
 // ── Tray helpers ──────────────────────────────────────────────────────────────
 
-fn rerender_tray_menu(
-    app: &AppHandle,
-    sync_state: &SyncState,
-) -> Result<tauri::menu::Menu<tauri_runtime_wry::Wry<EventLoopMessage>>, tauri::Error> {
+type TrayMenu = tauri::menu::Menu<tauri_runtime_wry::Wry<EventLoopMessage>>;
+
+/// The one tray menu: Open, one Pause/Remount entry per account, the plugins' items, Exit.
+fn build_tray_menu(app: &AppHandle, accounts: &[tray::TrayAccount]) -> Result<TrayMenu, tauri::Error> {
     let about_i = MenuItem::with_id(app, "about", "Open ncRS", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Exit Nextcloud", true, None::<&str>)?;
 
@@ -1166,22 +1294,9 @@ fn rerender_tray_menu(
         .id("tray-menu")
         .item(&about_i);
 
-    if *sync_state == SyncState::Unmounted {
-        let remount_i = MenuItem::with_id(app, "remount", "Remount", true, None::<&str>)?;
-        builder = builder.item(&remount_i);
-    } else if *sync_state == SyncState::Wiped {
-        let wiped_i = MenuItem::with_id(app, "wiped", "Device wiped — reconfigure to reconnect", false, None::<&str>)?;
-        builder = builder.item(&wiped_i);
-    } else {
-        let pause_text = match sync_state {
-            SyncState::Idle | SyncState::Degraded(_) | SyncState::Offline => "Pause Sync",
-            SyncState::Paused => "Resume Sync",
-            SyncState::Syncing => "Pause Sync",
-            SyncState::Unmounted | SyncState::Wiped => unreachable!(),
-            SyncState::Error(_) => "Sync Error",
-        };
-        let pause_i = MenuItem::with_id(app, "pause", pause_text, true, None::<&str>)?;
-        builder = builder.item(&pause_i);
+    for entry in tray::account_entries(accounts) {
+        let item = MenuItem::with_id(app, entry.id, entry.label, entry.enabled, None::<&str>)?;
+        builder = builder.item(&item);
     }
 
     let plugin_items = plugins::all_tray_items(app)?;
@@ -1199,31 +1314,29 @@ fn rerender_tray_menu(
         .build()
 }
 
-// Icons are embedded at compile time; the installed binary must not depend
-// on the build machine's checkout path (CARGO_MANIFEST_DIR).
-#[derive(Clone, Copy)]
-enum TrayIcon {
-    Idle,
-    Paused,
-    Syncing,
-    Error,
-    Warning,
+fn tray_accounts(reg: &Registry) -> Vec<tray::TrayAccount> {
+    reg.all()
+        .iter()
+        .map(|a| tray::TrayAccount { id: a.id.clone(), name: a.display_name(), state: a.current_state() })
+        .collect()
 }
 
-impl TrayIcon {
-    fn for_state(state: &SyncState) -> Self {
-        match state {
-            SyncState::Idle => TrayIcon::Idle,
-            SyncState::Paused | SyncState::Unmounted | SyncState::Wiped => TrayIcon::Paused,
-            SyncState::Syncing => TrayIcon::Syncing,
-            // A total outage is a failure, not a warning: WebDAV, notify_push and
-            // every queued upload are down together.
-            SyncState::Error(_) | SyncState::Offline => TrayIcon::Error,
-            SyncState::Degraded(_) => TrayIcon::Warning,
-        }
+/// Re-renders the single tray icon and menu from every account's state: the icon is
+/// the worst state of all of them.
+fn refresh_tray(app: &AppHandle) {
+    let reg = app.state::<Arc<Registry>>();
+    let Some(tray_id) = reg.tray_id.lock().unwrap().clone() else { return };
+    let Some(tray) = app.tray_by_id(&tray_id) else { return };
+    let accounts = tray_accounts(&reg);
+    let icon = tray::aggregate(accounts.iter().map(|a| &a.state));
+    let _ = tray.set_icon(Some(load_icon(icon)));
+    if let Ok(menu) = build_tray_menu(app, &accounts) {
+        let _ = tray.set_menu(Some(menu));
     }
 }
 
+// Icons are embedded at compile time; the installed binary must not depend
+// on the build machine's checkout path (CARGO_MANIFEST_DIR).
 fn load_icon(kind: TrayIcon) -> Image<'static> {
     static ICONS: [std::sync::OnceLock<Image<'static>>; 5] = [const { std::sync::OnceLock::new() }; 5];
     let (slot, bytes): (usize, &'static [u8]) = match kind {
@@ -1240,6 +1353,48 @@ fn load_icon(kind: TrayIcon) -> Image<'static> {
 
 fn open_main_window(app: &AppHandle) {
     ncrs_plugin::open_main_window(app);
+}
+
+/// Tray Pause/Resume for one account.
+fn toggle_pause(app: &AppHandle, acct: &Acct) {
+    let new_state = {
+        let mut state = acct.sync_state.lock().unwrap();
+        *state = if *state == SyncState::Paused {
+            SyncState::Idle
+        } else {
+            SyncState::Paused
+        };
+        state.clone()
+    };
+
+    acct.paused.store(
+        new_state == SyncState::Paused,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+
+    // The daemon always runs out-of-process now (spawned by us or
+    // owned externally) — forward the toggle over IPC either way;
+    // the subscribe/poll loop mirrors the confirmed state back.
+    {
+        let verb = if new_state == SyncState::Paused { "PAUSE" } else { "RESUME" };
+        let sock = acct.socket();
+        thread::spawn(move || {
+            if ipc_request(&sock, &[verb]).is_none() {
+                log::warn!("could not forward {} to ncrs daemon", verb);
+            }
+        });
+    }
+
+    let paused = new_state == SyncState::Paused;
+    let body = match (acct.id.is_primary() && app.state::<Arc<Registry>>().all().len() == 1, paused) {
+        (true, true) => "Sync paused".to_string(),
+        (true, false) => "Sync resumed".to_string(),
+        (false, true) => format!("{}: sync paused", acct.display_name()),
+        (false, false) => format!("{}: sync resumed", acct.display_name()),
+    };
+    app.notification().builder().title("NCRS Sync Status").body(body).show().ok();
+
+    emit_state(app, acct, new_state.to_string());
 }
 
 // ── Main entry point ──────────────────────────────────────────────────────────
@@ -1262,7 +1417,7 @@ extern "C" fn on_terminate(_sig: libc::c_int) {
 /// since `prepare_mount_point` detaches a stale mount when it comes back up, but
 /// until then every `ls` in the user's home tree trips over it. The tray's Exit
 /// item already unmounts cleanly; this routes signals through the same path.
-fn install_shutdown_handlers(state: Arc<AppState>) {
+fn install_shutdown_handlers(reg: Arc<Registry>) {
     unsafe {
         libc::signal(libc::SIGTERM, on_terminate as *const () as usize);
         libc::signal(libc::SIGINT, on_terminate as *const () as usize);
@@ -1272,26 +1427,29 @@ fn install_shutdown_handlers(state: Arc<AppState>) {
             thread::sleep(Duration::from_millis(200));
         }
         log::info!("received termination signal — unmounting before exit");
-        graceful_unmount(&state);
+        for acct in reg.all() {
+            graceful_unmount(&acct);
+        }
         std::process::exit(0);
     });
 }
 
-/// The tray-quit unmount, reused for signal shutdown.
-fn graceful_unmount(state: &AppState) {
-    // Attach mode: the mount belongs to an external daemon, so it is not ours
-    // to tear down.
-    if state.attached.load(std::sync::atomic::Ordering::Relaxed) {
-        log::info!("shutdown: leaving external daemon's mount untouched");
+/// The tray-quit unmount, reused for signal shutdown. One account at a time: a busy
+/// mount of one never keeps another from being left in order.
+fn graceful_unmount(acct: &AccountState) {
+    // Attach mode (or the account's systemd unit): the mount belongs to a daemon
+    // that is not ours to tear down, and it keeps running after the GUI quits.
+    if acct.attached.load(std::sync::atomic::Ordering::Relaxed) {
+        log::info!("shutdown: leaving {}'s daemon and mount untouched", acct.id);
         return;
     }
-    let mount_point = state
+    let mount_point = acct
         .mount_options
         .lock()
         .ok()
         .and_then(|o| o.as_ref().map(|o| o.mount_point.to_string_lossy().to_string()));
     if let Some(mp) = mount_point {
-        log::info!("shutdown: unmounting {}", mp);
+        log::info!("shutdown: unmounting {} ({})", mp, acct.id);
         // Deliberately not a lazy detach — same reasoning as try_clean_unmount:
         // a busy mount is better left dying with the process (the next start
         // detaches it) than freed while still in use.
@@ -1301,7 +1459,7 @@ fn graceful_unmount(state: &AppState) {
     }
 }
 
-/// Whether another ncRS instance is already serving the IPC socket.
+/// Whether another ncRS instance is already serving the primary IPC socket.
 ///
 /// `tauri-plugin-single-instance` handles the handoff by calling
 /// `std::process::exit(0)` in the *second* process — correct, but it prints
@@ -1309,13 +1467,49 @@ fn graceful_unmount(state: &AppState) {
 /// diagnose from a terminal. Detect the same condition ourselves first, purely
 /// so we can say what happened.
 fn running_instance_socket() -> Option<String> {
-    let sock = ncrs_core::ipc::socket_path();
+    let sock = account::socket_path_for(&AccountId::primary());
     // Existence alone is not enough: a killed instance can leave the path
     // behind. Only a socket that still accepts a connection means "running".
     match std::os::unix::net::UnixStream::connect(&sock) {
         Ok(_) => Some(sock.to_string_lossy().into_owned()),
         Err(_) => None,
     }
+}
+
+/// Notices accounts added or removed behind the GUI's back (a config file dropped
+/// in, deleted, or written by `ncrs-ctl`/another tool) and keeps the registry, the
+/// switcher and the tray in step. Cheap: a directory listing every 15 s.
+fn spawn_account_watcher(app: AppHandle, reg: Arc<Registry>) {
+    spawn(async move {
+        loop {
+            sleep(Duration::from_secs(15)).await;
+            let r2 = reg.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let mut ids: Vec<AccountId> = account::configured().into_iter().map(|a| a.id).collect();
+                // A listing that failed (or raced a write) must not read as "account
+                // gone": an existing account is only dropped when its file is.
+                for a in r2.all() {
+                    if !a.id.is_primary() && !ids.contains(&a.id) && account::config_path_for(&a.id).is_file() {
+                        ids.push(a.id.clone());
+                    }
+                }
+                ids
+            })
+            .await
+            .unwrap_or_default();
+            let changed = reg.sync(&ids);
+            if changed.is_empty() {
+                continue;
+            }
+            for gone in &changed.removed {
+                gone.next_generation();
+            }
+            emit_accounts(&app);
+            for added in changed.added {
+                spawn(start_ncfs_daemon(app.clone(), added));
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1330,14 +1524,11 @@ pub fn run() {
     }
 
     // Logging is handled by tauri-plugin-log (see plugin registration below).
-    let app_state = Arc::new(AppState::default());
-    install_shutdown_handlers(app_state.clone());
-    let app_state_setup = app_state.clone();
-    let app_state_menu = app_state.clone();
-
-    let tray_icon_id: Arc<Mutex<Option<TrayIconId>>> = Arc::new(Mutex::new(None));
-    let tray_id_setup = tray_icon_id.clone();
-    let tray_id_menu = tray_icon_id.clone();
+    let registry = Arc::new(Registry::new());
+    registry.sync(&account::configured().into_iter().map(|a| a.id).collect::<Vec<_>>());
+    install_shutdown_handlers(registry.clone());
+    let registry_setup = registry.clone();
+    let registry_menu = registry.clone();
 
     tauri::Builder::default()
         // Serves the built-in "interface failed to load" page. Registered here
@@ -1354,6 +1545,7 @@ pub fn run() {
         // Must be the first plugin: a second launch (e.g. the app-menu entry
         // while the autostarted instance runs) would spawn a second daemon
         // that steals the FUSE mount — surface the existing window instead.
+        // One GUI process serves every account, so one guard covers them all.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_main_window(app);
         }))
@@ -1376,13 +1568,21 @@ pub fn run() {
                 }
             }
         })
-        .manage(app_state)
+        .manage(registry)
         .invoke_handler(tauri::generate_handler![
             close_window,
             get_config_status,
             start_login_flow,
+            cancel_login_flow,
             path_exists,
             setup_mount_point,
+            suggest_mount_point,
+            list_accounts,
+            add_account,
+            remove_account,
+            start_account,
+            stop_account,
+            restart_account,
             get_sync_state,
             get_user_info,
             get_nc_theme,
@@ -1430,12 +1630,15 @@ pub fn run() {
             log::info!("plugin setup done: nc_passwords");
             nc_gnome_integration::setup(app.handle());
             log::info!("plugin setup done: nc_gnome_integration");
-            let state_listener = app_state_setup.clone();
-            spawn(start_ncfs_daemon(app.handle().clone(), app_state_setup));
+            // Every configured account (the primary always, configured or not: a
+            // fresh install signs in as the primary) gets attached or started.
+            for acct in registry_setup.all() {
+                spawn(start_ncfs_daemon(app.handle().clone(), acct));
+            }
 
-            let initial_state = SyncState::Idle;
-            let menu = rerender_tray_menu(app.handle(), &initial_state)?;
-            let icon = load_icon(TrayIcon::Idle);
+            let accounts = tray_accounts(&registry_setup);
+            let menu = build_tray_menu(app.handle(), &accounts)?;
+            let icon = load_icon(tray::aggregate(accounts.iter().map(|a| &a.state)));
 
             let tray = TrayIconBuilder::new()
                 .menu(&menu)
@@ -1449,29 +1652,8 @@ pub fn run() {
                 .build(app)
                 .unwrap();
 
-            tray_id_setup.lock().unwrap().replace(tray.id().clone());
-
-            let tray_id_listener = tray_icon_id.clone();
-            let app_handle_listener = app.handle().clone();
-            app.listen("sync-state-changed", move |event| {
-                let payload = event.payload().trim_matches('"');
-                let tray_id = tray_id_listener.lock().unwrap().clone();
-                let Some(tray_id) = tray_id else { return };
-                let ss = state_listener.sync_state.lock().unwrap().clone();
-                let Some(tray) = app_handle_listener.tray_by_id(&tray_id) else { return };
-
-                let icon_kind = match payload {
-                    "wiped" | "offline" => TrayIcon::Error,
-                    "unmounted" | "paused" => TrayIcon::Paused,
-                    "syncing" => TrayIcon::Syncing,
-                    p if p.starts_with("degraded:") => TrayIcon::Warning,
-                    _ => TrayIcon::Idle,
-                };
-                let _ = tray.set_icon(Some(load_icon(icon_kind)));
-                if let Ok(menu) = rerender_tray_menu(&app_handle_listener, &ss) {
-                    let _ = tray.set_menu(Some(menu));
-                }
-            });
+            registry_setup.tray_id.lock().unwrap().replace(tray.id().clone());
+            spawn_account_watcher(app.handle().clone(), registry_setup.clone());
 
             Ok(())
         })
@@ -1481,107 +1663,32 @@ pub fn run() {
             // handler in `run` keeps the tray-only process alive with no windows,
             // and open_main_window rebuilds the webview when reopened.
         })
-        .on_menu_event(move |app, event| match event.id.as_ref() {
-            "about" => open_main_window(app),
-            "pause" => {
-                let tray_id = tray_id_menu.lock().unwrap().clone();
-                let Some(tray_id) = tray_id else { return };
-                let Some(tray) = app.tray_by_id(&tray_id) else { return };
-
-                let new_state = {
-                    let mut state = app_state_menu.sync_state.lock().unwrap();
-                    *state = if *state == SyncState::Paused {
-                        SyncState::Idle
-                    } else {
-                        SyncState::Paused
-                    };
-                    state.clone()
-                };
-
-                app_state_menu.paused.store(
-                    new_state == SyncState::Paused,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-
-                // The daemon always runs out-of-process now (spawned by us or
-                // owned externally) — forward the toggle over IPC either way;
-                // the subscribe/poll loop mirrors the confirmed state back.
-                {
-                    let verb = if new_state == SyncState::Paused { "PAUSE" } else { "RESUME" };
-                    thread::spawn(move || {
-                        if ipc_request(&[verb]).is_none() {
-                            log::warn!("could not forward {} to ncrs daemon", verb);
-                        }
-                    });
-                }
-
-                let _ = tray.set_icon(Some(load_icon(TrayIcon::for_state(&new_state))));
-
-                app.notification()
-                    .builder()
-                    .title("NCRS Sync Status")
-                    .body(if new_state == SyncState::Paused { "Sync paused" } else { "Sync resumed" })
-                    .show()
-                    .unwrap();
-
-                if let Ok(menu) = rerender_tray_menu(app.app_handle(), &new_state) {
-                    let _ = tray.set_menu(Some(menu));
-                }
-
-                app.emit("sync-state-changed", new_state.to_string()).ok();
-            }
-            "remount" => {
-                let tray_id = tray_id_menu.lock().unwrap().clone();
-                let Some(tray_id) = tray_id else { return };
-                let Some(tray) = app.tray_by_id(&tray_id) else { return };
-
-                {
-                    let ss = app_state_menu.sync_state.lock().unwrap();
-                    if !matches!(*ss, SyncState::Unmounted | SyncState::Error(_)) { return; }
-                }
-
-                *app_state_menu.sync_state.lock().unwrap() = SyncState::Idle;
-                app_state_menu.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-                app.emit("sync-state-changed", "idle").ok();
-
-                let _ = tray.set_icon(Some(load_icon(TrayIcon::Idle)));
-                if let Ok(menu) = rerender_tray_menu(app.app_handle(), &SyncState::Idle) {
-                    let _ = tray.set_menu(Some(menu));
-                }
-
-                let remount_state = app_state_menu.clone();
-                let remount_app = app.app_handle().clone();
-                spawn(start_ncfs_daemon(remount_app, remount_state));
-            }
-            "quit" => {
-                let mount_point = app_state_menu.mount_options.lock().unwrap()
-                    .as_ref()
-                    .map(|o| o.mount_point.to_string_lossy().to_string());
-                // Attach mode: the mount belongs to the external daemon —
-                // quitting the tray must not unmount it.
-                if app_state_menu.attached.load(std::sync::atomic::Ordering::Relaxed) {
-                    log::info!("quit: leaving external daemon's mount untouched");
-                    app.exit(0);
-                    return;
-                }
-                if let Some(mp) = mount_point {
-                    log::info!("quit: unmounting {}", mp);
-                    // Never fall back to a lazy detach: the process is about
-                    // to exit either way, and a still-busy mount left in
-                    // place just dies with the process into a dead (ENOTCONN)
-                    // mount — prepare_mount_point already detaches that
-                    // safely on the next start. A lazy unmount instead frees
-                    // the path immediately while still in use, so a stray
-                    // path-based write from whatever's still open lands
-                    // straight on the real underlying directory.
-                    if try_clean_unmount(&mp) {
-                        // Best-effort: refuses non-empty or still-mounted dirs.
-                        let _ = std::fs::remove_dir(&mp);
-                    }
+        .on_menu_event(move |app, event| {
+            let id = event.id.as_ref();
+            if id == "about" {
+                open_main_window(app);
+            } else if id == "quit" {
+                // Each account on its own: one the GUI spawned is unmounted cleanly;
+                // an external or systemd-supervised daemon keeps running untouched.
+                // (Never a lazy detach: see graceful_unmount.)
+                for acct in registry_menu.all() {
+                    graceful_unmount(&acct);
                 }
                 app.exit(0);
+            } else if let Some((action, account_id)) = tray::parse_menu_id(id) {
+                let Some(acct) = registry_menu.get(account_id.as_str()) else { return };
+                match action {
+                    TrayAction::Pause => toggle_pause(app, &acct),
+                    TrayAction::Remount => {
+                        if !matches!(acct.current_state(), SyncState::Unmounted | SyncState::Error(_)) {
+                            return;
+                        }
+                        begin_start(app, &acct);
+                    }
+                }
+            } else {
+                plugins::handle_plugin_tray_event(app, id);
             }
-            other => { plugins::handle_plugin_tray_event(app, other); }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -1614,55 +1721,92 @@ fn mount_folder_problem(opts: &MountOptions) -> Option<String> {
     }
 }
 
-async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), ()> {
-    sleep(Duration::from_millis(500)).await;
+/// Clears `starting` however `start_ncfs_daemon` returns.
+struct StartingGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
-    let opts = match ncrs_core::config::load_config() {
+/// Attach to the account's daemon, starting one if none answers, then keep mirroring
+/// its state. Runs per account and per (re)start; a second call while one is in
+/// progress for the same account does nothing.
+async fn start_ncfs_daemon(app: AppHandle, state: Acct) -> Result<(), ()> {
+    if state.starting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::info!("{}: start already in progress", state.id);
+        return Ok(());
+    }
+    let _starting = StartingGuard(&state.starting);
+    let generation = state.next_generation();
+    sleep(Duration::from_millis(500)).await;
+    let sock = state.socket();
+
+    let opts = match accounts::load_config_for(&state.id) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("ncrs config error: {}", e);
-            app.notification()
-                .builder()
-                .title("ncRS: configuration missing")
-                .body(&e)
-                .show()
-                .ok();
+            eprintln!("ncrs config error ({}): {}", state.id, e);
+            // A fresh install has no config yet and signs in from the UI: say nothing for
+            // a missing file, only for one that exists but cannot be used.
+            if account::config_path_for(&state.id).exists() {
+                app.notification()
+                    .builder()
+                    .title("ncRS: configuration missing")
+                    .body(&e)
+                    .show()
+                    .ok();
+            }
             return Ok(());
         }
     };
 
     *state.mount_options.lock().unwrap() = Some(opts.clone());
-    app.emit("mount-ready", ()).ok();
+    emit_for(&app, &state, "mount-ready", ());
+    refresh_tray(&app);
 
-    let base_url = ncrs_core::notifications::base_url(&opts.url);
-    let user = opts.username.clone().unwrap_or_default();
-    let pass = opts.password.clone().unwrap_or_default();
-    nc_passwords::set_credentials(&app, &base_url, &user, &pass);
-    nc_gnome_integration::set_credentials(&base_url, &user, &pass);
+    // The plugins hold one set of credentials, for the primary account only.
+    if state.id.is_primary() {
+        let base_url = ncrs_core::notifications::base_url(&opts.url);
+        let user = opts.username.clone().unwrap_or_default();
+        let pass = opts.password.clone().unwrap_or_default();
+        nc_passwords::set_credentials(&app, &base_url, &user, &pass);
+        nc_gnome_integration::set_credentials(&base_url, &user, &pass);
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     state.attached.store(false, std::sync::atomic::Ordering::Relaxed);
-    let external_daemon = tokio::task::spawn_blocking(|| ipc_request(&["STATE"]))
-        .await
-        .ok()
-        .flatten()
-        .is_some();
+    let external_daemon = tokio::task::spawn_blocking({
+        let sock = sock.clone();
+        move || ipc_request(&sock, &["STATE"])
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some();
 
     if external_daemon {
         // Another daemon (e.g. the ncrs systemd user service) already owns
         // the mount — mark it as not ours to tear down, then attach like any
         // other daemon below.
-        log::info!("existing ncrs daemon detected — attaching via IPC");
+        log::info!("existing ncrs daemon for {} detected — attaching via IPC", state.id);
         state.attached.store(true, std::sync::atomic::Ordering::Relaxed);
     } else if let Some(msg) = {
         // Off the runtime and bounded: the check stats the mount point, which
         // blocks if a hung daemon still holds a FUSE mount there. On timeout
-        // let the daemon start and report it.
+        // let the daemon start and report it. A clash with another account's
+        // mount point or cache is reported the same way (the daemon would refuse
+        // it too, with the reason only in its own log).
         let o = opts.clone();
+        let id = state.id.clone();
         tokio::time::timeout(
             Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || mount_folder_problem(&o)),
+            tokio::task::spawn_blocking(move || {
+                account::ensure_isolated(&id, &o.mount_point, &o.url)
+                    .err()
+                    .map(|e| format!("mount folder: {}", e))
+                    .or_else(|| mount_folder_problem(&o))
+            }),
         )
         .await
         .ok()
@@ -1671,9 +1815,8 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
     } {
         // The daemon would refuse this folder and exit with the reason only in
         // its own log — say it here instead.
-        log::error!("{}", msg);
-        *state.sync_state.lock().unwrap() = SyncState::Error(msg.clone());
-        app.emit("sync-state-changed", format!("error:{}", msg)).ok();
+        log::error!("{}: {}", state.id, msg);
+        set_state(&app, &state, SyncState::Error(msg));
         let _ = shutdown_tx.send(true);
         return Ok(());
     } else {
@@ -1684,12 +1827,14 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
         // spawning `ncrs` here rather than calling mount_ncfs() in-process
         // keeps the GUI a peer IPC client of the service.
         let ncrs_bin = ncrs_binary_path();
-        log::info!("no ncrs daemon found — spawning {}", ncrs_bin.display());
-        match tokio::task::spawn_blocking(move || spawn_ncrs_daemon(&ncrs_bin))
+        log::info!("no ncrs daemon found for {} — spawning {}", state.id, ncrs_bin.display());
+        let spawn_id = state.id.clone();
+        match tokio::task::spawn_blocking(move || spawn_ncrs_daemon(&ncrs_bin, &spawn_id))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
         {
-            Ok(DaemonStart::Service) => {}
+            // systemd owns it now: quitting the GUI must leave it (and its mount) running.
+            Ok(DaemonStart::Service) => state.attached.store(true, std::sync::atomic::Ordering::Relaxed),
             Ok(DaemonStart::Child(mut child)) => {
                 // Purely bookkeeping so the child never lingers as a zombie;
                 // attached_subscribe_loop below is what detects the daemon
@@ -1701,9 +1846,8 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
             }
             Err(e) => {
                 let msg = format!("failed to start ncrs: {}", e);
-                log::error!("{}", msg);
-                *state.sync_state.lock().unwrap() = SyncState::Error(msg.clone());
-                app.emit("sync-state-changed", format!("error:{}", msg)).ok();
+                log::error!("{}: {}", state.id, msg);
+                set_state(&app, &state, SyncState::Error(msg));
                 let _ = shutdown_tx.send(true);
                 return Ok(());
             }
@@ -1713,14 +1857,16 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
         // short poll here avoids logging spurious "disconnected" noise on the
         // very first attempt.
         for _ in 0..50 {
-            if ipc_request(&["STATE"]).is_some() {
+            let s = sock.clone();
+            let up = tokio::task::spawn_blocking(move || ipc_request(&s, &["STATE"]).is_some()).await.unwrap_or(false);
+            if up {
                 break;
             }
             sleep(Duration::from_millis(100)).await;
         }
     }
 
-    spawn(attached_subscribe_loop(app.clone(), state.clone(), shutdown_tx));
+    spawn(attached_subscribe_loop(app.clone(), state.clone(), generation, shutdown_tx));
 
     // Notification polling — async on Tokio runtime, no dedicated OS thread
     match opts.credentials() {
@@ -1731,14 +1877,14 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
             let poll_url = opts.url.clone();
             let poll_opts = opts.clone();
             let notif_shutdown = shutdown_rx.clone();
-            log::info!("notification polling starting for {}", ncrs_core::notifications::base_url(&poll_url));
+            log::info!("notification polling starting for {} ({})", ncrs_core::notifications::base_url(&poll_url), poll_state.id);
             spawn(async move {
                 let base = ncrs_core::notifications::base_url(&poll_url);
                 // Ids already on screen; None until the first fetch sets the
                 // baseline, so startup doesn't pop every unread notification.
                 let mut seen: Option<std::collections::HashSet<u64>> = None;
                 loop {
-                    if *notif_shutdown.borrow() { break; }
+                    if *notif_shutdown.borrow() || !poll_state.is_current(generation) { break; }
                     let b = base.clone();
                     let c = poll_creds.clone();
                     // Re-read per poll rather than captured once: this loop
@@ -1758,12 +1904,13 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
                             }
                             seen = Some(notifs.iter().map(|n| n.notification_id).collect());
                             *poll_state.notifications.lock().unwrap() = notifs.clone();
-                            poll_app.emit("notifications-updated", notifs).ok();
+                            emit_for(&poll_app, &poll_state, "notifications-updated", notifs);
                         }
                         Ok(Err(e)) if e.contains("401") || e.contains("Unauthorized") || e.contains("not logged in") => {
                             // Reload credentials from keyring — the password may have been
                             // updated by a new login without the polling loop restarting.
-                            match tokio::task::spawn_blocking(ncrs_core::config::load_config).await {
+                            let id = poll_state.id.clone();
+                            match tokio::task::spawn_blocking(move || accounts::load_config_for(&id)).await {
                                 Ok(Ok(fresh)) => match fresh.credentials() {
                                     Ok(fresh_creds) if fresh_creds.secret() != poll_creds.secret() => {
                                         log::info!("notification poll: reloaded credentials after 401");
@@ -1771,15 +1918,15 @@ async fn start_ncfs_daemon(app: AppHandle, state: Arc<AppState>) -> Result<(), (
                                         // Don't surface as error yet — retry next cycle with fresh creds.
                                     }
                                     _ => {
-                                        log::warn!("fetch notifications: {}", e);
+                                        log::warn!("fetch notifications ({}): {}", poll_state.id, e);
                                         *poll_state.auth_error.lock().unwrap() = Some(e.clone());
-                                        poll_app.emit("sync-state-changed", "error:authentication failed — re-login required").ok();
+                                        emit_state(&poll_app, &poll_state, "error:authentication failed — re-login required");
                                     }
                                 },
                                 _ => {
-                                    log::warn!("fetch notifications: {}", e);
+                                    log::warn!("fetch notifications ({}): {}", poll_state.id, e);
                                     *poll_state.auth_error.lock().unwrap() = Some(e.clone());
-                                    poll_app.emit("sync-state-changed", "error:authentication failed — re-login required").ok();
+                                    emit_state(&poll_app, &poll_state, "error:authentication failed — re-login required");
                                 }
                             }
                         }
@@ -1832,9 +1979,9 @@ enum SubscribeOutcome {
 /// snapshot until the connection drops. Blocking: runs on a spawn_blocking
 /// thread that parks on the socket read while idle, so an idle attached GUI
 /// burns no CPU (this is what replaces the old 2s poll cadence).
-fn run_subscription(app: AppHandle, state: Arc<AppState>) -> SubscribeOutcome {
+fn run_subscription(app: AppHandle, state: Acct, generation: u64) -> SubscribeOutcome {
     use std::io::{BufRead, BufReader, Write};
-    let sock = ncrs_core::ipc::socket_path();
+    let sock = state.socket();
     let stream = match std::os::unix::net::UnixStream::connect(&sock) {
         Ok(s) => s,
         Err(_) => return SubscribeOutcome::Disconnected { was_connected: false },
@@ -1858,7 +2005,7 @@ fn run_subscription(app: AppHandle, state: Arc<AppState>) -> SubscribeOutcome {
         // Old daemon replied "unknown" (or something else) — fall back to polling.
         return SubscribeOutcome::Unsupported;
     }
-    log::info!("attached to external daemon via push subscription");
+    log::info!("attached to {}'s daemon via push subscription", state.id);
 
     // Baseline so only newly-appeared errors raise a desktop notification, and
     // each field's last raw JSON so an unchanged field is neither re-parsed nor
@@ -1874,6 +2021,10 @@ fn run_subscription(app: AppHandle, state: Arc<AppState>) -> SubscribeOutcome {
             Ok(0) => return SubscribeOutcome::Disconnected { was_connected: true }, // EOF
             Ok(_) => {}
             Err(_) => return SubscribeOutcome::Disconnected { was_connected: true }, // timeout/error
+        }
+        // A restart or removal started a newer generation: this subscription is stale.
+        if !state.is_current(generation) {
+            return SubscribeOutcome::Disconnected { was_connected: true };
         }
         let line = line.trim_end();
         if line == "PING" || line.is_empty() {
@@ -1901,8 +2052,8 @@ struct SnapshotCache {
 /// cache and look healthy while creds are invalid). Returns the mapped state
 /// when the stored state actually changed, so the caller emits sync-state-changed.
 /// Shared by the push path ([`apply_snapshot`]) and the legacy [`attached_poll_loop`].
-fn apply_state_word(state: &Arc<AppState>, word: &str) -> Option<SyncState> {
-    let new_state = match word {
+fn parse_state_word(word: &str) -> SyncState {
+    match word {
         "paused" => SyncState::Paused,
         "syncing" => SyncState::Syncing,
         "unmounted" => SyncState::Unmounted,
@@ -1911,7 +2062,11 @@ fn apply_state_word(state: &Arc<AppState>, word: &str) -> Option<SyncState> {
         s if s.starts_with("degraded:") => SyncState::Degraded(s["degraded:".len()..].to_string()),
         "offline" => SyncState::Offline,
         _ => SyncState::Idle,
-    };
+    }
+}
+
+fn apply_state_word(state: &Acct, word: &str) -> Option<SyncState> {
+    let new_state = parse_state_word(word);
     let mut ss = state.sync_state.lock().unwrap();
     let auth_err = state.auth_error.lock().unwrap().is_some();
     // A revoked token trips the daemon's own connectivity probe (its 401 calls
@@ -1938,13 +2093,13 @@ fn apply_state_word(state: &Arc<AppState>, word: &str) -> Option<SyncState> {
 /// Apply one pushed snapshot — `<state>\x1e<errors>\x1e<transfers>\x1e<journal>\x1e<conflicts>` —
 /// to shared state and emit the frontend events. Push-driven equivalent of the
 /// old attach poll plus the error/transfer/journal pollers, minus the timers.
-fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: &mut SnapshotCache) {
+fn apply_snapshot(app: &AppHandle, state: &Acct, payload: &str, cache: &mut SnapshotCache) {
     let parts: Vec<&str> = payload.split('\x1e').collect();
 
     // 0: daemon sync state (change-gated inside apply_state_word).
     if let Some(s) = parts.first() {
         if let Some(new_state) = apply_state_word(state, s) {
-            app.emit("sync-state-changed", new_state.to_string()).ok();
+            emit_state(app, state, new_state.to_string());
         }
     }
 
@@ -1955,9 +2110,12 @@ fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: 
                 let count = errors.len();
                 if count > cache.error_count {
                     for err in errors.iter().skip(cache.error_count) {
+                        // With several accounts, name the one the error is about.
+                        let many = app.state::<Arc<Registry>>().all().len() > 1;
+                        let title = if many { format!("ncRS: Sync Error ({})", state.display_name()) } else { "ncRS: Sync Error".to_string() };
                         app.notification()
                             .builder()
-                            .title("ncRS: Sync Error")
+                            .title(title)
                             .body(format!("{}: {}", err.path.display(), err.message))
                             .show()
                             .ok();
@@ -1968,7 +2126,7 @@ fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: 
                     log.clear();
                     log.extend(errors.iter().cloned());
                 }
-                app.emit("sync-errors-updated", &errors).ok();
+                emit_for(app, state, "sync-errors-updated", &errors);
                 cache.error_count = count;
                 cache.errors_json = json.to_string();
             }
@@ -1984,7 +2142,7 @@ fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: 
                     map.clear();
                     map.extend(transfers.iter().cloned().map(|t| (ncrs_core::whole_file_transfer(&t.path), t)));
                 }
-                app.emit("transfers-updated", &transfers).ok();
+                emit_for(app, state, "transfers-updated", &transfers);
                 cache.transfers_json = json.to_string();
             }
         }
@@ -2007,11 +2165,11 @@ fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: 
                 .unwrap()
                 .replace_from_remote(entries, conflicts.clone());
             if jchanged {
-                app.emit("journal-updated", pending).ok();
+                emit_for(app, state, "journal-updated", pending);
                 cache.journal_json = journal_raw.to_string();
             }
             if cchanged {
-                app.emit("conflicts-updated", &conflicts).ok();
+                emit_for(app, state, "conflicts-updated", &conflicts);
                 cache.conflicts_json = conflicts_raw.to_string();
             }
         }
@@ -2023,16 +2181,21 @@ fn apply_snapshot(app: &AppHandle, state: &Arc<AppState>, payload: &str, cache: 
 /// to [`attached_poll_loop`] for a daemon too old to support SUBSCRIBE.
 async fn attached_subscribe_loop(
     app: AppHandle,
-    state: Arc<AppState>,
+    state: Acct,
+    generation: u64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) {
     let mut failures = 0u32;
     let mut failing_since: Option<std::time::Instant> = None;
     loop {
+        if !state.is_current(generation) {
+            let _ = shutdown_tx.send(true);
+            return;
+        }
         let outcome = tokio::task::spawn_blocking({
             let app = app.clone();
             let state = state.clone();
-            move || run_subscription(app, state)
+            move || run_subscription(app, state, generation)
         })
         .await
         .unwrap_or(SubscribeOutcome::Disconnected { was_connected: false });
@@ -2040,7 +2203,7 @@ async fn attached_subscribe_loop(
         match outcome {
             SubscribeOutcome::Unsupported => {
                 log::info!("daemon lacks SUBSCRIBE — using legacy poll loop");
-                attached_poll_loop(app, state, shutdown_tx).await;
+                attached_poll_loop(app, state, generation, shutdown_tx).await;
                 return;
             }
             SubscribeOutcome::Disconnected { was_connected } => {
@@ -2055,11 +2218,14 @@ async fn attached_subscribe_loop(
                 // ~6s of failed reconnects: the daemon is gone, unless systemd is
                 // restarting it (the mount waits for it). Show Unmounted; the
                 // Remount menu re-probes and re-attaches or mounts embedded.
-                if failures >= 3 && !keep_waiting_for_service(since).await {
-                    log::warn!("external ncrs daemon stopped responding — detaching");
+                if !state.is_current(generation) {
+                    let _ = shutdown_tx.send(true);
+                    return;
+                }
+                if failures >= 3 && !keep_waiting_for_service(&state, since).await {
+                    log::warn!("ncrs daemon of {} stopped responding — detaching", state.id);
                     state.attached.store(false, std::sync::atomic::Ordering::Relaxed);
-                    *state.sync_state.lock().unwrap() = SyncState::Unmounted;
-                    app.emit("sync-state-changed", "unmounted").ok();
+                    set_state(&app, &state, SyncState::Unmounted);
                     let _ = shutdown_tx.send(true);
                     return;
                 }
@@ -2074,15 +2240,21 @@ async fn attached_subscribe_loop(
 // frontend commands behave identically in both modes.
 async fn attached_poll_loop(
     app: AppHandle,
-    state: Arc<AppState>,
+    state: Acct,
+    generation: u64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) {
     let mut failures = 0u32;
     let mut failing_since: Option<std::time::Instant> = None;
     loop {
         sleep(Duration::from_secs(2)).await;
+        if !state.is_current(generation) {
+            let _ = shutdown_tx.send(true);
+            return;
+        }
 
-        let replies = tokio::task::spawn_blocking(|| ipc_request(&["STATE", "ERRORS", "TRANSFERS", "JOURNAL", "CONFLICTS"]))
+        let sock = state.socket();
+        let replies = tokio::task::spawn_blocking(move || ipc_request(&sock, &["STATE", "ERRORS", "TRANSFERS", "JOURNAL", "CONFLICTS"]))
             .await
             .ok()
             .flatten();
@@ -2092,11 +2264,10 @@ async fn attached_poll_loop(
             // ~6s of silence: the daemon is gone, unless systemd is restarting
             // it. Show Unmounted; the Remount menu re-probes and either
             // re-attaches (service restarted) or mounts embedded (mount point now free).
-            if failures >= 3 && !keep_waiting_for_service(since).await {
-                log::warn!("external ncrs daemon stopped responding — detaching");
+            if failures >= 3 && !keep_waiting_for_service(&state, since).await {
+                log::warn!("ncrs daemon of {} stopped responding — detaching", state.id);
                 state.attached.store(false, std::sync::atomic::Ordering::Relaxed);
-                *state.sync_state.lock().unwrap() = SyncState::Unmounted;
-                app.emit("sync-state-changed", "unmounted").ok();
+                set_state(&app, &state, SyncState::Unmounted);
                 let _ = shutdown_tx.send(true);
                 return;
             }
@@ -2107,7 +2278,7 @@ async fn attached_poll_loop(
 
         let word = replies.first().map(String::as_str).unwrap_or("");
         if let Some(new_state) = apply_state_word(&state, word) {
-            app.emit("sync-state-changed", new_state.to_string()).ok();
+            emit_state(&app, &state, new_state.to_string());
         }
 
         // The error/transfer pollers read these maps and emit the usual
@@ -2250,16 +2421,8 @@ mod search_path_tests {
 mod sync_state_tests {
     use super::*;
 
-    #[test]
-    fn offline_reads_as_a_failure_icon() {
-        assert!(matches!(
-            TrayIcon::for_state(&SyncState::Offline),
-            TrayIcon::Error
-        ));
-        assert!(matches!(
-            TrayIcon::for_state(&SyncState::Degraded("x".into())),
-            TrayIcon::Warning
-        ));
+    fn account_state() -> Acct {
+        Arc::new(AccountState::new(AccountId::primary()))
     }
 
     #[test]
@@ -2267,7 +2430,7 @@ mod sync_state_tests {
         // The connectivity probe's 401 flags the daemon offline too, so the
         // daemon's "offline" word must not bury the auth error — that error is
         // what renders the Log in button.
-        let state = Arc::new(AppState::default());
+        let state = account_state();
         *state.auth_error.lock().unwrap() = Some("authentication failed".into());
         *state.sync_state.lock().unwrap() =
             SyncState::Error("authentication failed — re-login required".into());
@@ -2276,7 +2439,7 @@ mod sync_state_tests {
 
         // The auth error is emitted as an event without ever being stored, so the
         // hold must not depend on the stored state already being an Error.
-        let fresh = Arc::new(AppState::default());
+        let fresh = account_state();
         *fresh.auth_error.lock().unwrap() = Some("authentication failed".into());
         assert_eq!(apply_state_word(&fresh, "offline"), None);
         assert_eq!(*fresh.sync_state.lock().unwrap(), SyncState::Idle);
@@ -2286,7 +2449,7 @@ mod sync_state_tests {
     fn offline_survives_the_ipc_word_round_trip() {
         // Attach mode mirrors an external daemon: the state word it sends must
         // decode back to Offline, not fall through to the Idle default.
-        let state = Arc::new(AppState::default());
+        let state = account_state();
         assert_eq!(
             apply_state_word(&state, &SyncState::Offline.to_string()),
             Some(SyncState::Offline)
