@@ -34,6 +34,7 @@ no() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 bounded() { timeout -s KILL "$@"; }   # exit 137 = the call was still blocked in the kernel
 sha() { sha256sum | awk '{print $1}'; }
 dav_get() { curl -s -u "$1" "$2$3"; }   # <auth> <url> <path>
+dav_code() { curl -s -o /dev/null -w '%{http_code}' -u "$1" "$2$3"; }
 prop() { systemctl --user show -p "$2" --value "$1"; }   # <unit> <property>
 state() { echo "MainPID=$(prop "$1" MainPID) NRestarts=$(prop "$1" NRestarts) ActiveState=$(prop "$1" ActiveState) Result=$(prop "$1" Result) NFileDescriptorStore=$(prop "$1" NFileDescriptorStore)"; }
 jlog() { journalctl --user -u "$1" -o cat --no-pager 2>/dev/null; }
@@ -125,7 +126,7 @@ grep -q '^password:' "$HOME/.config/ncrs/config.yaml" || { echo 'FAIL: the prima
 [ -f /usr/lib/systemd/user/ncrs@.service ] || { echo 'FAIL: the ncrs@.service template is not installed'; exit 1; }
 
 echo "→ 0. the template unit"
-[ "$(systemctl --user show -p ExecStart --value "$US" | grep -o 'argv\[\]=[^;]*')" = 'argv[]=/usr/bin/ncrs --account second' ] \
+[ "$(systemctl --user show -p ExecStart --value "$US" | grep -o 'argv\[\]=[^;]*' | sed 's/ *$//')" = 'argv[]=/usr/bin/ncrs --account second' ] \
     && ok "ncrs@second.service runs 'ncrs --account second'" \
     || no "ExecStart of $US is '$(systemctl --user show -p ExecStart --value "$US")'"
 for p in NotifyAccess FileDescriptorStoreMax FileDescriptorStorePreserve Restart WatchdogUSec StartLimitBurst; do
@@ -273,7 +274,7 @@ for _ in $(seq 1 90); do [ "$(dav_get "$AUTH_S" "$URL_S" hold/w.txt | sha)" = "$
 [ "$(dav_get "$AUTH_S" "$URL_S" hold/w.txt | sha)" = "$want_s" ] \
     && ok "everything written on the secondary across its restart, crash and freeze reached its backend in order" \
     || no "the secondary's file is wrong on its backend: '$(dav_get "$AUTH_S" "$URL_S" hold/w.txt | head -c 80)'"
-[ "$(dav_get "$AUTH_S" "$URL_S" hold/during-freeze.txt)" = "" ] \
+[ "$(dav_code "$AUTH_S" "$URL_S" hold/during-freeze.txt)" = 404 ] \
     && ok "the file written on the primary during the secondary's freeze is not on the secondary's backend" \
     || no "during-freeze.txt leaked onto the secondary's backend"
 
@@ -285,7 +286,7 @@ systemctl --user stop "$US"
     && ok "stop: ${US} ActiveState=inactive, its fd store dropped" || no "stop: $(state "$US")"
 enotconn "stop: a stat of the secondary's mount" stat "$MS/hold"
 enotconn "stop: a held descriptor's write on the secondary" bash -c 'printf x >&5'
-[ ! -S "$SOCK_S" ] && ok "stop: the secondary's socket is gone" || no "stop: ${SOCK_S} is still there"
+[ -z "$(hello_field "$SOCK_S" 6)" ] && ok "stop: nothing answers on the secondary's socket any more" || no "stop: ${SOCK_S} still answers"
 untouched "stop" "$UP" "$sp"
 held_p "stop" "p5-"
 [ -S "$SOCK_P" ] && ok "stop: the primary's socket is still there" || no "stop: the primary's socket vanished"
