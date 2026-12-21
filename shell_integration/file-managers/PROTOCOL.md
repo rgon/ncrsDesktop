@@ -8,14 +8,17 @@ other, and nothing here requires the GUI.
 ## Transport
 
 - Unix stream socket at `$XDG_RUNTIME_DIR/ncrs.sock` (mode 0600). Without
-  `XDG_RUNTIME_DIR` the service uses a private per-uid directory; see
-  `socket_dir()` in `ncrs_core/src/ipc.rs`.
+  `XDG_RUNTIME_DIR` the service uses a private per-uid directory
+  (`<tmp>/ncrs-<uid>`); see `socket_dir()` in `ncrs_core/src/ipc.rs`. That is
+  the *primary* account's socket; further accounts have their own, see
+  [Accounts](#accounts).
 - Request: one line, `VERB[ args]\n`, at most 16 KiB.
 - Reply: exactly one line per request, except for the streaming verbs `WATCH`
   and `SUBSCRIBE`, which take over the connection.
 - Separators: fields `\t`, records `\x1e` (DETAILDIR) or `\t` (change feeds).
 - Paths are absolute local paths under the mount point. A path outside the
-  mount gets `unknown`, an empty reply or `error: path not under mount`.
+  mount gets `unknown`, an empty reply or `error: path not under mount`. Each
+  daemon only knows its own account's mount point.
 - Errors start with `error: `. An unrecognised verb replies `unknown`.
 - Paths are sent raw: no escaping is defined, so a path containing `\t`,
   `\x1e` or `\n` cannot be represented (such names are not supported).
@@ -23,21 +26,31 @@ other, and nothing here requires the GUI.
   (KDE file dialogs) must connect lazily. The mount point is only known from
   `HELLO`, so "lazily" means on the first *local-file* lookup, with a cheap
   failure (a missing socket is one stat) and a backoff. Streaming connections
-  (`WATCH`) should open only once a path under the mount has been seen.
+  (`WATCH`) should open only once a path under the mount has been seen. With
+  several accounts this applies per account: see [Accounts](#accounts).
 
 ## Handshake
 
 ```
 HELLO <client-id> <proto>
-→ OK\t<proto>\t<package-version>\t<mount-point>\t<capabilities>
+→ OK\t<proto>\t<package-version>\t<mount-point>\t<capabilities>\t<account-id>
 ```
 
 `client-id` is `[A-Za-z0-9._/-]{1,64}`, e.g. `nautilus`, `dolphin-kf6`,
 `ncrs-gui`, `ncrs-ctl`. Adapters take the mount point from this reply rather than
-parsing `config.yaml`. The capabilities field is comma-separated; current set:
-`detaildir,events,watch,search,thumbnail,weburl,keep,evict,integrations`.
+parsing `config.yaml` (which can differ from what the service mounted, e.g. with
+a `--mount-point` override). The capabilities field is comma-separated; current
+set: `detaildir,events,watch,search,thumbnail,weburl,keep,evict,integrations,accounts`.
 A protocol mismatch is logged on both sides, and the connection keeps working
 for every verb both sides know.
+
+`account-id` is the account this daemon serves: `default` for the primary one,
+else the secondary account's id. It is an additive trailing field, so a client
+must ignore fields it does not know and tolerate a reply without it (a daemon
+from before accounts, which has the primary account only). The `accounts`
+capability says the daemon sends it. Every daemon reports *its own* mount point:
+with several accounts there is one `HELLO` per daemon, and the mount points
+differ.
 
 `VERSION <n>` → `<proto>\t<package-version>` is the v2 handshake, kept as an alias.
 It carries no mount point, so v3-only adapters (Dolphin) do not support v2 daemons.
@@ -45,6 +58,71 @@ It carries no mount point, so v3-only adapters (Dolphin) do not support v2 daemo
 `HELLO` is per connection and optional. A `WATCH`-only connection does not
 need it, but it then does not appear in `CLIENTS`: say `HELLO` on the query
 connection so the adapter shows as connected.
+
+## Accounts
+
+Each Nextcloud account is served by its own daemon process, with its own socket,
+mount point, cache and state. The *primary* account (id `default`) is the one
+that has always existed and keeps every name it had; a *secondary* account has an
+id.
+
+An account id is `[a-z0-9][a-z0-9_-]{0,31}`.
+
+| | Primary (`default`) | Secondary `<id>` |
+|---|---|---|
+| Socket | `$XDG_RUNTIME_DIR/ncrs.sock` | `$XDG_RUNTIME_DIR/ncrs-<id>.sock` |
+| Config | `~/.config/ncrs/config.yaml` | `~/.config/ncrs/accounts/<id>.yaml` |
+
+`ncrs-default.sock` is **not** a valid socket name: `default` always means the
+unsuffixed socket. A name that does not match the id rule is not ours and must be
+ignored, as must anything that is not a socket.
+
+### Discovery
+
+An adapter finds the accounts by listing the socket directory (the same one the
+daemon resolves: `$XDG_RUNTIME_DIR`, else `<tmp>/ncrs-<uid>`, which must be owned
+by the user) for `ncrs.sock` and `ncrs-*.sock`, and validating each name with the
+id rule above. Listing a directory opens no connection. Repeat the listing every
+few seconds, off the UI thread, so accounts that appear (a daemon started later, a
+secondary account added) or disappear are picked up without restarting the file
+manager. The config files (`config.yaml`, `accounts/*.yaml`) may be read for their
+`mount_point` as a hint of what is mounted before any daemon has been contacted.
+
+### Routing
+
+An adapter keeps one connection, one state machine and one backoff **per
+account**:
+
+- A path belongs to the account whose mount point contains it (the mount point
+  itself, or anything below it). The mount point is the one the daemon's `HELLO`
+  reported, falling back to the config's `mount_point` only until `HELLO` has
+  answered. The comparison is lexical (never stat the path, it is on a FUSE
+  mount). If mounts nest, the deepest one wins.
+- Every request that carries a path (`STATUS`, `DETAIL`, `DETAILDIR`, `WEBURL`,
+  `KEEP`, `EVICT`, `THUMBNAIL`, …) goes to that account's daemon, and so do its
+  change feeds (`EVENTS`, `WATCH`, `CHANGES`, `FILE_CHANGES`). A path under no
+  account's mount is `unknown`: no emblem, no menu, no request.
+- A path in a change record is only acted on if it is inside the mount of the
+  account that sent it (and not inside a deeper mount of another account).
+- `SEARCH <term>` has no path: ask every live account and merge the result
+  groups. Result identifiers must stay unambiguous across accounts (prefix them
+  with the account id; the primary account's may stay as they are), and the
+  group headings should name the account when more than one answered.
+- Open a connection to an account only once a path under *some* known mount has
+  been looked up. A daemon that is gone, refuses connections or is wedged costs
+  one timeout, after which the adapter skips that account for a growing pause
+  (for example 1 s doubling up to 30 s) instead of failing every lookup; a new
+  socket file means the daemon restarted, so forget the pause and say `HELLO`
+  again. A dead account must never delay or alter the answers for the others.
+
+A short-lived process that handles one file and exits (a thumbnailer) should not
+say `HELLO` per file: it may route by the config files' `mount_point` alone, then
+connect to the owning account's socket (found by name, one stat), and treats an
+account whose socket is missing as not running.
+
+Adapters that only ever see one account behave exactly as before: the socket is
+`ncrs.sock`, the account is `default`, and a daemon that predates accounts needs
+no change on the adapter's side.
 
 ## Status vocabulary
 
