@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Per-process client of the ncrs IPC socket (protocol v3, see
-// shell_integration/file-managers/PROTOCOL.md).
+// Per-process client of one ncrs daemon's IPC socket (protocol v3, see
+// shell_integration/file-managers/PROTOCOL.md). One NcrsClient talks to one
+// account; NcrsAccounts (ncrsaccounts.h) owns one per account and routes paths.
 //
 // The overlay plugin is loaded into every Dolphin process, so this client
 // stays idle until a local file URL is looked up, fails cheaply when the
@@ -33,6 +34,7 @@ class NcrsClient : public QObject
 public:
     struct Options {
         QString socketPath;
+        QString accountId = QStringLiteral("default"); // from the socket name; HELLO's field wins
         QString clientId;          // "dolphin-kf6" / "dolphin-kf5"
         int cacheTtlMs = 30000;    // DETAILDIR freshness, as in the Nautilus adapter
         int minBackoffMs = 1000;   // first retry after a failed connect
@@ -46,10 +48,6 @@ public:
     explicit NcrsClient(const Options &options, QObject *parent = nullptr);
     ~NcrsClient() override;
 
-    // The process-wide client on $XDG_RUNTIME_DIR/ncrs.sock.
-    static NcrsClient *instance();
-    static QString defaultSocketPath();
-
     // Cached state of an absolute local path. Returns false on a miss (or
     // when the path is outside the mount) after scheduling whatever is needed
     // to answer later through entryChanged(): connecting, then a DETAILDIR of
@@ -57,6 +55,8 @@ public:
     bool lookup(const QString &path, NcrsEntry *out);
 
     bool isConnected() const { return m_state == State::Ready; }
+    QString socketPath() const { return m_opt.socketPath; }
+    QString accountId() const { return m_accountId; }
     QString mountPoint() const { return m_mountPoint; }
     QString daemonVersion() const { return m_daemonVersion; }
     QStringList capabilities() const { return m_capabilities; }
@@ -113,6 +113,7 @@ private:
     qint64 nowMs() const { return m_clock.elapsed(); }
 
     Options m_opt;
+    QString m_accountId;
     State m_state = State::Idle;
     QLocalSocket *m_query = nullptr;
     QLocalSocket *m_watch = nullptr;

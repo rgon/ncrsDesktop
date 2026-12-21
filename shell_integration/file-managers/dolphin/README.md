@@ -5,7 +5,8 @@ Nextcloud mount in Dolphin. Two pieces:
 
 - `ncrsoverlayplugin.so`, a `KOverlayIconPlugin` that Dolphin loads from
   `<qt-plugins>/kf6/overlayicon/` (or `kf5/overlayicon/`). It speaks the ncrs
-  IPC protocol v3 (`../PROTOCOL.md`) as client `dolphin-kf6` / `dolphin-kf5`.
+  IPC protocol v3 (`../PROTOCOL.md`) as client `dolphin-kf6` / `dolphin-kf5`,
+  to every account's daemon (see "Several accounts").
 - `servicemenu/ncrs.desktop`, a ServiceMenu with a "Nextcloud (ncrs)" submenu:
   *Always Keep on This Device* (`ncrs-ctl keep`), *Free Up Space*
   (`ncrs-ctl evict`) and *Open in Nextcloud Web* (`ncrs-ctl weburl --open`).
@@ -51,6 +52,26 @@ the table uses the names Dolphin's own VCS plugins use.
   coalesced, and `RESYNC` refetches every cached directory. After a reconnect
   the stream resumes with `WATCH <seq>`.
 
+## Several accounts
+
+Each ncrs account is its own daemon with its own socket and mount point: the
+primary account's is `$XDG_RUNTIME_DIR/ncrs.sock`, a secondary account `<id>`'s
+is `ncrs-<id>.sock`. `NcrsAccounts` (`src/ncrsaccounts.cpp`) owns one
+`NcrsClient` per account and routes each path:
+
+- Discovery is lazy: the first local-file lookup lists the socket directory
+  (`ncrs.sock`, `ncrs-*.sock`; `ncrs-default.sock` and invalid ids are not ours)
+  and later lookups re-list it at most every 5 s. A socket that appears later is
+  picked up by the next lookup; while no account is connected, a backing-off timer
+  polls for one, and directories looked at in the meantime are queried when it
+  appears. An account whose socket is gone and that is not connected is dropped.
+- A path goes to the connected account whose `HELLO` mount point contains it, the
+  deepest mount winning. Paths outside every mount get no emblem, as before.
+- Accounts are independent: each has its own connection, cache, `WATCH` stream and
+  backoff. A stopped, stale or wedged account only delays its own paths.
+- A daemon that sends no account field in `HELLO` (older than multi-account) is
+  the primary account. Single-account setups behave as before.
+
 ## Build
 
 Needs CMake, a C++17 compiler, extra-cmake-modules and the Qt/KF development
@@ -68,6 +89,10 @@ sudo apt install cmake g++ extra-cmake-modules qtbase5-dev libkf5kio-dev libkf5c
 cmake -S . -B build5 -DCMAKE_INSTALL_PREFIX=/usr -DQT_MAJOR_VERSION=5
 cmake --build build5
 ```
+
+Without a KF6/KF5 toolchain here, `scripts/build-dolphin-plugin.sh --remote --test`
+builds and tests in a throwaway Debian container on the build host (via
+`scripts/remote-build.sh`).
 
 `-DBUILD_TESTING=OFF` skips the tests (they need the Qt Test module, which is
 part of `qt6-base-dev` / `qtbase5-dev`).
@@ -95,7 +120,7 @@ The `ncrs` .deb ships both plugins. To package it locally, stage them first:
 
 ```sh
 QT_LOGGING_RULES="ncrs.dolphin.debug=true" dolphin 2>&1 | grep ncrs
-ncrs-ctl clients            # is dolphin-kf6 connected?
+ncrs-ctl clients            # is dolphin-kf6 connected? (once per account's daemon)
 ncrs-ctl status ~/Nextcloud/some/file
 ```
 

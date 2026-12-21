@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ncrsoverlayplugin.h"
 
+#include "ncrsaccounts.h"
 #include "ncrsclient.h"
 #include "ncrsemblems.h"
 
 #include <QUrl>
 
 NcrsOverlayPlugin::NcrsOverlayPlugin(QObject *parent)
-    : NcrsOverlayPlugin(NcrsClient::instance(), parent)
+    : NcrsOverlayPlugin(NcrsAccounts::instance(), parent)
 {
 }
 
-NcrsOverlayPlugin::NcrsOverlayPlugin(NcrsClient *client, QObject *parent)
+NcrsOverlayPlugin::NcrsOverlayPlugin(NcrsAccounts *accounts, QObject *parent)
     : KOverlayIconPlugin(parent)
-    , m_client(client)
+    , m_accounts(accounts)
 {
-    connect(m_client, &NcrsClient::entryChanged, this, &NcrsOverlayPlugin::onEntryChanged);
+    connect(m_accounts, &NcrsAccounts::entryChanged, this, &NcrsOverlayPlugin::onEntryChanged);
 }
 
 QStringList NcrsOverlayPlugin::getOverlays(const QUrl &item)
@@ -26,7 +27,7 @@ QStringList NcrsOverlayPlugin::getOverlays(const QUrl &item)
     while (path.size() > 1 && path.endsWith(QLatin1Char('/')))
         path.chop(1);
     NcrsEntry entry;
-    if (!m_client->lookup(path, &entry))
+    if (!m_accounts->lookup(path, &entry))
         return {};
     return ncrsOverlays(entry);
 }

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ncrsclient.h"
 
-#include <QDir>
 #include <QFileInfo>
 #include <QLoggingCategory>
-
-#include <unistd.h>
 
 Q_LOGGING_CATEGORY(lcNcrs, "ncrs.dolphin", QtWarningMsg)
 
@@ -43,6 +40,7 @@ bool parseDetailRecord(const QString &record, QString *name, NcrsEntry *entry)
 NcrsClient::NcrsClient(const Options &options, QObject *parent)
     : QObject(parent)
     , m_opt(options)
+    , m_accountId(options.accountId)
     , m_backoffMs(options.minBackoffMs)
     , m_watchBackoffMs(options.minBackoffMs)
 {
@@ -66,28 +64,6 @@ NcrsClient::NcrsClient(const Options &options, QObject *parent)
 NcrsClient::~NcrsClient()
 {
     dropConnection();
-}
-
-QString NcrsClient::defaultSocketPath()
-{
-    // Mirrors socket_dir() in ncrs_core/src/ipc.rs.
-    const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
-    if (!runtime.isEmpty())
-        return QString::fromLocal8Bit(runtime) + QStringLiteral("/ncrs.sock");
-    return QDir::tempPath() + QStringLiteral("/ncrs-%1/ncrs.sock").arg(::getuid());
-}
-
-NcrsClient *NcrsClient::instance()
-{
-    // Deliberately leaked: Dolphin never unloads overlay plugins, and tearing
-    // sockets down after QCoreApplication is gone buys nothing.
-    static NcrsClient *client = [] {
-        Options opt;
-        opt.socketPath = defaultSocketPath();
-        opt.clientId = QStringLiteral("dolphin-kf%1").arg(QT_VERSION_MAJOR);
-        return new NcrsClient(opt);
-    }();
-    return client;
 }
 
 bool NcrsClient::isUnderMount(const QString &path) const
@@ -203,7 +179,7 @@ void NcrsClient::handleReply(const Request &req, const QString &line)
 
 void NcrsClient::handleHello(const QString &line)
 {
-    // OK\t<proto>\t<package-version>\t<mount-point>\t<capabilities>
+    // OK\t<proto>\t<package-version>\t<mount-point>\t<capabilities>[\t<account-id>]
     const QStringList f = line.split(QLatin1Char('\t'));
     QString mount = f.value(3);
     while (mount.size() > 1 && mount.endsWith(QLatin1Char('/')))
@@ -223,9 +199,12 @@ void NcrsClient::handleHello(const QString &line)
     m_mountPrefix = mount == QLatin1String("/") ? mount : mount + QLatin1Char('/');
     m_daemonVersion = f.value(2);
     m_capabilities = f.value(4).split(QLatin1Char(','), Qt::SkipEmptyParts);
+    // Older daemons send no account field: they are the primary account.
+    if (!f.value(5).isEmpty())
+        m_accountId = f.value(5);
     m_state = State::Ready;
     m_backoffMs = m_opt.minBackoffMs;
-    qCDebug(lcNcrs) << "connected to ncrs" << m_daemonVersion << "mount" << m_mountPoint;
+    qCDebug(lcNcrs) << "connected to ncrs" << m_daemonVersion << "account" << m_accountId << "mount" << m_mountPoint;
     Q_EMIT connected();
 
     const QSet<QString> wanted = std::exchange(m_wantedBeforeHello, {});

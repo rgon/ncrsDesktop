@@ -47,7 +47,7 @@ private Q_SLOTS:
     void init()
     {
         m_sock = m_tmp.filePath(QStringLiteral("ncrs-%1.sock").arg(QLatin1String(QTest::currentTestFunction())));
-        m_server = new FakeNcrsServer(kMount, this);
+        m_server = new FakeNcrsServer(kMount, QString(), this);
         QVERIFY(m_server->listen(m_sock));
     }
 
@@ -72,6 +72,23 @@ private Q_SLOTS:
         QVERIFY(c.isUnderMount(kDocs));
         QVERIFY(c.isUnderMount(kMount));
         QVERIFY(!c.isUnderMount(kMount + QStringLiteral("2/file")));
+    }
+
+    void helloAccountFieldNamesTheAccount()
+    {
+        // A daemon from before multi-account sends no field: the primary.
+        NcrsClient old(options());
+        QCOMPARE(old.accountId(), QStringLiteral("default"));
+        old.lookup(kDocs + QStringLiteral("/a"), nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(old.isConnected(), 2000);
+        QCOMPARE(old.accountId(), QStringLiteral("default"));
+
+        m_server->setHelloReply(QStringLiteral("OK\t3\t0.1.94\t%1\tdetaildir,watch,accounts\twork").arg(kMount));
+        NcrsClient c(options());
+        c.lookup(kDocs + QStringLiteral("/a"), nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(c.isConnected(), 2000);
+        QCOMPARE(c.accountId(), QStringLiteral("work"));
+        QCOMPARE(c.mountPoint(), kMount);
     }
 
     void helloRejectedByOldDaemonStaysDisconnected()
