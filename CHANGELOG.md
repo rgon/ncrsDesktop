@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.94](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.93...ncrs-v0.1.94) (2026-12-22)
+
+
+### Features
+
+* **core:** add account ids with per-account config, socket and --account flag, refusing accounts that share a mount point or cache ([0427111](https://github.com/rgon/ncrsDesktop/commit/0427111472b0c73a8d507d4297f5bedb2777581c))
+* **ctl:** add --account and path routing to ncrs-ctl, and an accounts command listing each daemon's state ([ed1d30d](https://github.com/rgon/ncrsDesktop/commit/ed1d30d1ecd6d50cafb26fac29064a2364043866))
+* **dolphin:** route overlay lookups to the account whose mount owns the path ([75f2373](https://github.com/rgon/ncrsDesktop/commit/75f23737f7833344e464e5b718cafbd296f526ad))
+* **gnome-search:** query every account's daemon and merge the results ([931f4f9](https://github.com/rgon/ncrsDesktop/commit/931f4f96c5726bb1236771a5d42a83cd73913f68))
+* **gui:** add an account switcher with per-account state, add and remove flows ([0b91ff0](https://github.com/rgon/ncrsDesktop/commit/0b91ff0981461162343db3ec7636b6d75db68752))
+* **gui:** serve several accounts from one GUI process with per-account state, daemons and an aggregate tray ([7486489](https://github.com/rgon/ncrsDesktop/commit/748648941457a11e1aefaa07ef7cdff82465b9f0))
+* **gui:** sign-in, settings and search views act on a given account and sign-in can add one ([2c63432](https://github.com/rgon/ncrsDesktop/commit/2c634320d9f9d3cefc0517f1619d8dc8585da4fe))
+* **nautilus:** route each path to the account that mounts it, with per-account connections, discovery and backoff ([c1a942e](https://github.com/rgon/ncrsDesktop/commit/c1a942e5bac6e378cdcea553dc495aee1989fb81))
+* **open:** route ncrs-open and probe_preview to the right account by --account, URI server and user, or mount path ([ba76886](https://github.com/rgon/ncrsDesktop/commit/ba768864e8188856e4c9bc507c652b3cf50f1a2d))
+* **packaging:** ship an ncrs@.service template for secondary accounts and clean up its global enables on removal ([11c7455](https://github.com/rgon/ncrsDesktop/commit/11c7455d8cb5bb6617df9cfefaecd68a2ff6f0ca))
+* **preview:** send the file path with the preview request for servers whose oc:fileid is only a label ([e4c7702](https://github.com/rgon/ncrsDesktop/commit/e4c770202ba43ac17230583a7c92b09ad35969b0))
+* **thumbnailer:** route STATUS and THUMBNAIL to the account whose mount holds the file ([46c7297](https://github.com/rgon/ncrsDesktop/commit/46c7297cd8506b2649633af6f5acfa84141123e8))
+
+
+### Bug Fixes
+
+* **core:** compare mount points after folding dot segments, and send ncrs-ctl the same normalised path it routed by ([8784b61](https://github.com/rgon/ncrsDesktop/commit/8784b61ec576547a98c8e84943431986f72b7507))
+* **core:** end the FUSE session after a remote wipe so the daemon exits and releases its mount ([6fd18a2](https://github.com/rgon/ncrsDesktop/commit/6fd18a2624d40e35a7e8124ff6b15085796e1953))
+* **core:** remote wipe clears the daemon's own config and keyring entry, and desktop-profiles.json stays machine-wide ([c8ee9ba](https://github.com/rgon/ncrsDesktop/commit/c8ee9ba51a1b6b9abc73773d3eac6a92391ed32f))
+* **desktop:** make the machine-wide profile store and Baloo exclusions safe under several account daemons ([34ac1e1](https://github.com/rgon/ncrsDesktop/commit/34ac1e1c936c3c60bf979195265ebdfd7167de86))
+* **dolphin:** register QLocalSocket::LocalSocketError so Qt 5 delivers queued socket errors and the client backs off and retries ([2f5d699](https://github.com/rgon/ncrsDesktop/commit/2f5d699608a54c6c1ab5c50766bc0ad519fdb5ea))
+* **gui:** keep an account whole when removal fails, check isolation when a mount point is changed, and quote server-supplied names in the config ([410d224](https://github.com/rgon/ncrsDesktop/commit/410d224e7e078d9aee48c30afd6f07d855f0f0c4))
+* **gui:** open the account switcher from the header name instead of a duplicate bar ([29d9532](https://github.com/rgon/ncrsDesktop/commit/29d95326d4e33e94e9dda71c933b98efd4826d6a))
+
 ## [0.1.93](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.92...ncrs-v0.1.93) (2026-10-24)
 
 
