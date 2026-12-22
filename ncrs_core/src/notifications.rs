@@ -46,15 +46,20 @@ struct OcsResponse {
     ocs: OcsBody,
 }
 
-/// Extracts the scheme+host from a WebDAV URL, e.g.
-/// `https://cloud.example.com/remote.php/dav/files/user/` → `https://cloud.example.com`
+/// The server's base URL from a WebDAV URL: everything in front of `/remote.php/`, which is where every other Nextcloud endpoint
+/// (`/core/preview`, `/ocs/...`, `/index.php/...`) lives too. For a server at the host root that is scheme+host, e.g.
+/// `https://cloud.example.com/remote.php/dav/files/user/` -> `https://cloud.example.com`; for one installed in a subfolder (or
+/// served under a path by a gateway) it keeps that path, e.g. `https://api.example.com/files/remote.php/dav/files/u/` ->
+/// `https://api.example.com/files`. A URL with no `/remote.php/` falls back to scheme+host.
 pub fn base_url(webdav_url: &str) -> String {
     let after_scheme = webdav_url.find("://").map(|i| i + 3).unwrap_or(0);
-    let host_end = webdav_url[after_scheme..]
-        .find('/')
+    let end = webdav_url[after_scheme..]
+        .find("/remote.php/")
+        .or_else(|| webdav_url[after_scheme..].strip_suffix("/remote.php").map(str::len))
+        .or_else(|| webdav_url[after_scheme..].find('/'))
         .map(|i| i + after_scheme)
         .unwrap_or(webdav_url.len());
-    webdav_url[..host_end].to_string()
+    webdav_url[..end].to_string()
 }
 
 /// Cached per HTTP/3 variant (both are reachable: the h3 calls fall back to h2).
@@ -144,5 +149,32 @@ pub fn dismiss_notification(
             Ok(())
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::base_url;
+
+    #[test]
+    fn a_server_at_the_host_root_is_scheme_and_host() {
+        assert_eq!(base_url("https://cloud.example.com/remote.php/dav/files/user/"), "https://cloud.example.com");
+        assert_eq!(base_url("https://cloud.example.com:8443/remote.php/dav/files/user/"), "https://cloud.example.com:8443");
+    }
+
+    #[test]
+    fn a_server_under_a_path_keeps_the_path() {
+        assert_eq!(
+            base_url("https://api.dev.logo.cl/suite-webdav/remote.php/dav/files/6ad68527d93f3a81047fba23/"),
+            "https://api.dev.logo.cl/suite-webdav"
+        );
+        assert_eq!(base_url("https://example.com/a/b/remote.php/dav/files/u/"), "https://example.com/a/b");
+        assert_eq!(base_url("https://example.com/nextcloud/remote.php"), "https://example.com/nextcloud");
+    }
+
+    #[test]
+    fn a_url_without_remote_php_falls_back_to_scheme_and_host() {
+        assert_eq!(base_url("https://example.com/dav/files/u/"), "https://example.com");
+        assert_eq!(base_url("https://example.com"), "https://example.com");
     }
 }
