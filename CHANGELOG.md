@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.95](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.94...ncrs-v0.1.95) (2026-12-22)
+
+
+### Bug Fixes
+
+* **core:** the server base keeps the path in front of /remote.php, so previews and other API calls reach a server installed under a path ([1068014](https://github.com/rgon/ncrsDesktop/commit/1068014d7293b898853f344f1a9a2630974aa3fd))
+
 ## [0.1.94](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.93...ncrs-v0.1.94) (2026-12-22)
 
 
