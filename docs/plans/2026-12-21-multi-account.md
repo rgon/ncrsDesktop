@@ -149,7 +149,7 @@ the branches are cherry-picked onto `feat/multi-account` one at a time.
 
 ## What landed
 
-Step 0, the foundation and wave 2 (A–G) are merged on `feat/multi-account`, plus:
+Step 0, the foundation and wave 2 (A–G) are on this branch, plus:
 
 - **Remote wipe now ends the session.** The e2e for two accounts exposed that the connectivity
   monitor only raised the shutdown flag after a wipe, while the main thread waits for the FUSE
@@ -165,7 +165,7 @@ Behaviour changes worth knowing:
 
 - A daemon the GUI starts as a systemd unit now counts as externally owned: quitting the GUI
   leaves its mount and process running (before, the GUI unmounted it). This also applies to the
-  primary account.
+  primary account. Decided as intended by the maintainer.
 - `restart_account` on a unit-run daemon is `systemctl stop` + `start`, so a changed mount point
   takes effect.
 - Plugins stay primary-only (one set of credentials); the Apps button is hidden for secondaries.
