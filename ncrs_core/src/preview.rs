@@ -124,30 +124,72 @@ impl Drop for FetchPermit {
     }
 }
 
-// Remembers fileIds the preview API has already 404'd (or otherwise failed) so
-// repeated readdirs of the same directory don't re-request a preview we already
-// know doesn't exist. Entries expire so a preview added later (e.g. cover art
-// embedded after the fact) gets retried eventually.
+// Remembers fileIds whose preview we already failed to get, so repeated readdirs of the same directory don't re-request
+// it right away. Each entry carries its own expiry: an hour when the server answered that there is no preview, a minute
+// when the failure was transient (timeout, rate limit, busy server), so a file is retried soon instead of staying
+// without a thumbnail for an hour.
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(3600);
+const TRANSIENT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Why a preview fetch failed; it decides how long the file is left alone.
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewError {
+    /// The server answered: there is no preview for this file.
+    NoPreview(String),
+    /// Transport error, timeout, body read error or a struggling server: worth another try soon.
+    Transient(String),
+    /// Our own cap on in-flight fetches; no request was sent.
+    NoSlot,
+}
+
+impl PreviewError {
+    /// How long the file stays in the negative cache; `None` = not cached at all.
+    fn ttl(&self) -> Option<Duration> {
+        match self {
+            PreviewError::NoPreview(_) => Some(NEGATIVE_CACHE_TTL),
+            PreviewError::Transient(_) => Some(TRANSIENT_CACHE_TTL),
+            PreviewError::NoSlot => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PreviewError::NoPreview(e) | PreviewError::Transient(e) => f.write_str(e),
+            PreviewError::NoSlot => f.write_str("preview fetch skipped: no free preview slot"),
+        }
+    }
+}
+
+/// Classifies a non-success preview status. Only a status that says "this file has no preview" is a `NoPreview`;
+/// an auth hiccup, a timeout-like status or a rate-limited/busy server (`backoff::is_struggling`) is `Transient`.
+fn classify_status(code: u16) -> PreviewError {
+    let msg = format!("preview API returned {}", code);
+    if matches!(code, 401 | 403 | 408 | 425) || crate::backoff::is_struggling(code) {
+        PreviewError::Transient(msg)
+    } else {
+        PreviewError::NoPreview(msg)
+    }
+}
 
 fn negative_cache() -> &'static Mutex<HashMap<u64, Instant>> {
     static CACHE: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The map stores each entry's expiry.
 fn is_negatively_cached(fileid: u64) -> bool {
     let cache = negative_cache().lock().unwrap();
-    cache
-        .get(&fileid)
-        .is_some_and(|t| t.elapsed() < NEGATIVE_CACHE_TTL)
+    cache.get(&fileid).is_some_and(|expiry| Instant::now() < *expiry)
 }
 
-fn mark_negative(fileid: u64) {
+fn mark_negative(fileid: u64, ttl: Duration) {
     let mut cache = negative_cache().lock().unwrap();
-    cache.insert(fileid, Instant::now());
+    let now = Instant::now();
+    cache.insert(fileid, now + ttl);
     if cache.len() > 20_000 {
-        let now = Instant::now();
-        cache.retain(|_, t| now.duration_since(*t) < NEGATIVE_CACHE_TTL);
+        cache.retain(|_, expiry| now < *expiry);
     }
 }
 
@@ -268,9 +310,9 @@ fn fetch_preview_bytes(
     remote_path: &Path,
     fileid: u64,
     px: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, PreviewError> {
     let Some(_permit) = FetchPermit::acquire_timeout(PREVIEW_SLOT_WAIT) else {
-        return Err("preview fetch skipped: no free preview slot".to_string());
+        return Err(PreviewError::NoSlot);
     };
     let t0 = std::time::Instant::now();
     let url = format!("{}/core/preview", base);
@@ -285,12 +327,12 @@ fn fetch_preview_bytes(
             .query(&[("fileId", &fid_str as &str), ("file", &file as &str), ("x", &size as &str), ("y", &size as &str), ("a", "0")])
     )
     .send()
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| PreviewError::Transient(e.to_string()))?;
 
     if !resp.status().is_success() {
-        return Err(format!("preview API returned {}", resp.status()));
+        return Err(classify_status(resp.status().as_u16()));
     }
-    let bytes = resp.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().map(|b| b.to_vec()).map_err(|e| PreviewError::Transient(e.to_string()))?;
     log::debug!("GET_THUMB fileId={} {}ms {} {}", fileid, t0.elapsed().as_millis(), bytes.len(), remote_path.display());
     Ok(bytes)
 }
@@ -400,7 +442,9 @@ pub fn prefetch_thumbnail(
     let raw = match fetch_preview_bytes(client, base, creds, remote_path, fileid, fetch_px) {
         Ok(d) => d,
         Err(e) => {
-            mark_negative(fileid);
+            if let Some(ttl) = e.ttl() {
+                mark_negative(fileid, ttl);
+            }
             log::debug!("thumbnail {}: {}", remote_path.display(), e);
             return;
         }
@@ -416,6 +460,8 @@ pub fn prefetch_thumbnail(
         let png = match png_for_size(&raw, fetch_px, size.px()) {
             Ok(d) => d,
             Err(e) => {
+                // The server answered 200 but what it sent cannot be decoded: it has no usable preview.
+                mark_negative(fileid, NEGATIVE_CACHE_TTL);
                 log::debug!("thumbnail {}: {}", remote_path.display(), e);
                 return;
             }
@@ -630,8 +676,32 @@ mod tests {
         // Use a fileId unlikely to collide with other tests sharing the process-wide cache.
         let fileid = 900_000_001;
         assert!(!is_negatively_cached(fileid));
-        mark_negative(fileid);
+        mark_negative(fileid, NEGATIVE_CACHE_TTL);
         assert!(is_negatively_cached(fileid));
+    }
+
+    #[test]
+    fn zero_ttl_entry_is_expired() {
+        let fileid = 900_000_002;
+        mark_negative(fileid, Duration::ZERO);
+        assert!(!is_negatively_cached(fileid));
+    }
+
+    #[test]
+    fn classify_status_separates_no_preview_from_transient() {
+        for code in [404u16, 415, 400, 410] {
+            assert!(matches!(classify_status(code), PreviewError::NoPreview(_)), "{code}");
+        }
+        for code in [401u16, 403, 408, 425, 429, 500, 502, 503] {
+            assert!(matches!(classify_status(code), PreviewError::Transient(_)), "{code}");
+        }
+    }
+
+    #[test]
+    fn error_ttls_and_no_slot_is_not_cached() {
+        assert_eq!(classify_status(404).ttl(), Some(NEGATIVE_CACHE_TTL));
+        assert_eq!(classify_status(503).ttl(), Some(TRANSIENT_CACHE_TTL));
+        assert_eq!(PreviewError::NoSlot.ttl(), None);
     }
 
     #[test]
