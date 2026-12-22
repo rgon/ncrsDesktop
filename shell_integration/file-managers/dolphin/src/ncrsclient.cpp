@@ -45,6 +45,11 @@ NcrsClient::NcrsClient(const Options &options, QObject *parent)
     , m_watchBackoffMs(options.minBackoffMs)
 {
     qRegisterMetaType<NcrsEntry>();
+    // The error handlers below are queued connections on errorOccurred. Qt 6 registers
+    // QLocalSocket::LocalSocketError itself; Qt 5 does not, and without this a queued
+    // connect fails ("Cannot queue arguments"), so a refused connect never reaches the
+    // handler and the client would sit in Connecting without backing off or retrying.
+    qRegisterMetaType<QLocalSocket::LocalSocketError>("QLocalSocket::LocalSocketError");
     m_clock.start();
 
     m_retryTimer.setSingleShot(true);
