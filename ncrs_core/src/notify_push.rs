@@ -158,7 +158,7 @@ pub(crate) fn discover_endpoints(
     client: &crate::http_clients::DavClient,
     base_url: &str,
     creds: &crate::auth::Credentials,
-) -> Result<NotifyPushInfo, String> {
+) -> Result<Option<NotifyPushInfo>, String> {
     let url = format!("{}/ocs/v2.php/cloud/capabilities?format=json", base_url);
     let resp = creds.apply(client
         .get(&url)
@@ -172,11 +172,15 @@ pub(crate) fn discover_endpoints(
     }
 
     let caps: OcsCapabilities = resp.json().map_err(|e| format!("capabilities parse error: {}", e))?;
-    let np = caps.ocs
-        .data
-        .capabilities
-        .notify_push
-        .ok_or_else(|| "notify_push capability not found (app not installed?)".to_string())?;
+    endpoints_from(caps, base_url)
+}
+
+/// The endpoints a capabilities document advertises. `Ok(None)` = the server has no notify_push
+/// capability (the app is not installed): not an error, there is simply no push to connect to.
+fn endpoints_from(caps: OcsCapabilities, base_url: &str) -> Result<Option<NotifyPushInfo>, String> {
+    let Some(np) = caps.ocs.data.capabilities.notify_push else {
+        return Ok(None);
+    };
     let ws_url = np.endpoints.websocket;
     validate_endpoint(&ws_url, base_url, EndpointKind::WebSocket)?;
     // A bad pre_auth endpoint drops the field rather than failing discovery:
@@ -191,7 +195,7 @@ pub(crate) fn discover_endpoints(
         },
         None => None,
     };
-    Ok(NotifyPushInfo { ws_url, pre_auth_url })
+    Ok(Some(NotifyPushInfo { ws_url, pre_auth_url }))
 }
 
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1094,5 +1098,43 @@ mod endpoint_validation_tests {
         assert!(err.contains("insecure"), "got: {}", err);
         // A secure endpoint is still fine even though the base is plaintext.
         assert!(validate_endpoint("wss://example.com/push/ws", base, EndpointKind::WebSocket).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::{endpoints_from, OcsCapabilities};
+
+    const BASE: &str = "https://cloud.example.com";
+
+    fn caps(json: &str) -> OcsCapabilities {
+        serde_json::from_str(json).expect("capabilities json")
+    }
+
+    #[test]
+    fn a_server_without_notify_push_is_not_an_error() {
+        let c = caps(r#"{"ocs":{"data":{"capabilities":{}}}}"#);
+        assert!(matches!(endpoints_from(c, BASE), Ok(None)));
+    }
+
+    #[test]
+    fn an_advertised_notify_push_is_discovered() {
+        let c = caps(
+            r#"{"ocs":{"data":{"capabilities":{"notify_push":{"endpoints":{
+                "websocket":"wss://cloud.example.com/push/ws",
+                "pre_auth":"https://cloud.example.com/push/pre_auth"}}}}}}"#,
+        );
+        let info = endpoints_from(c, BASE).expect("valid").expect("capability present");
+        assert_eq!(info.ws_url, "wss://cloud.example.com/push/ws");
+        assert_eq!(info.pre_auth_url.as_deref(), Some("https://cloud.example.com/push/pre_auth"));
+    }
+
+    #[test]
+    fn a_foreign_host_websocket_is_an_error_not_an_absence() {
+        let c = caps(
+            r#"{"ocs":{"data":{"capabilities":{"notify_push":{"endpoints":{
+                "websocket":"wss://attacker.example/ws"}}}}}}"#,
+        );
+        assert!(endpoints_from(c, BASE).is_err());
     }
 }

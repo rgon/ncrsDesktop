@@ -21,6 +21,8 @@ const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// monitor cycle.
 const PROBE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+/// How often a server that advertises no notify_push is asked again (an admin may install it later).
+const PUSH_ABSENT_RETRY: Duration = Duration::from_secs(600);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(5);
 // The read loop swallows read timeouts, so without a keepalive a silently dead
 // socket — NAT or VPN idle timeout, suspend/resume, a middlebox dropping the flow —
@@ -596,6 +598,7 @@ fn watcher_loop(
     callback: &ChangeCallback,
 ) {
     let mut reconnect_delay = Duration::from_secs(1);
+    let mut absent_logged = false;
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -617,9 +620,30 @@ fn watcher_loop(
         let http = clients.get();
 
         let info = match crate::notify_push::discover_endpoints(&http, base_url, creds) {
-            Ok(info) => {
+            Ok(Some(info)) => {
+                absent_logged = false;
                 log::info!("change_watcher: discovered endpoint {}", info.ws_url);
                 info
+            }
+            Ok(None) => {
+                // No notify_push on this server: nothing is wrong, so no warning and no backoff growth;
+                // listings keep their fallback TTL. Asked again rarely, in slices so a stopping watcher
+                // does not linger.
+                if !absent_logged {
+                    log::info!(
+                        "change_watcher: server has no notify_push; checking again every {}s",
+                        PUSH_ABSENT_RETRY.as_secs()
+                    );
+                    absent_logged = true;
+                }
+                reconnect_delay = Duration::from_secs(1);
+                let mut waited = Duration::ZERO;
+                while waited < PUSH_ABSENT_RETRY && !shutdown.load(Ordering::Relaxed) {
+                    let slice = Duration::from_secs(5);
+                    std::thread::sleep(slice);
+                    waited += slice;
+                }
+                continue;
             }
             Err(e) => {
                 log::warn!("change_watcher: discovery failed: {}", e);
