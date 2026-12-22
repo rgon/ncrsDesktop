@@ -1,11 +1,13 @@
 <script lang="ts">
     import Icon from "./Icon.svelte";
-    import { mdiChevronDown, mdiPlus, mdiPlay, mdiStop, mdiRestart, mdiDelete } from "@mdi/js";
+    import { mdiPlus, mdiPlay, mdiStop, mdiRestart, mdiDelete, mdiLogout } from "@mdi/js";
     import { dotClass, stateLabel, type AccountView } from "../lib/accounts";
 
-    // Shown only when more than one account exists. One slim bar under the header:
-    // the selected account (state dot, name) opens a list of every account with its
-    // mount point and state, the actions for the selected one, and "Add account".
+    // Shown only when more than one account exists. It is the menu the header's
+    // user name opens (no bar of its own: the header already names the selected
+    // account): every account with its mount point and state, the actions for the
+    // selected one, "Add account" and "Log out". Render it inside the header's
+    // `.dropdown`, as a sibling of the trigger.
     let {
         accounts,
         selected,
@@ -16,6 +18,7 @@
         onstop,
         onrestart,
         onremove,
+        onlogout,
     }: {
         accounts: AccountView[];
         selected: string;
@@ -27,6 +30,7 @@
         onstop: (id: string) => Promise<void>;
         onrestart: (id: string) => Promise<void>;
         onremove: (id: string, deleteCache: boolean) => Promise<void>;
+        onlogout: () => void;
     } = $props();
 
     let confirming = $state<string | null>(null);
@@ -58,108 +62,83 @@
     }
 </script>
 
-<div class="as-bar">
-    <div class="dropdown dropdown-start as-drop">
-        <div tabindex="0" role="button" class="as-trigger" title={current?.mount_point ?? ""}>
-            <span class={dotClass(current ? stateOf(current) : "idle")}></span>
-            <span class="as-name">{current?.display_name ?? "—"}</span>
-            <Icon class="as-chev" path={mdiChevronDown} />
-        </div>
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <div tabindex="0" class="dropdown-content as-panel">
-            <ul class="as-list">
-                {#each accounts as a (a.id)}
-                    <li>
-                        <button class="as-row" class:as-selected={a.id === selected} onclick={() => pick(a.id)}>
-                            <span class={dotClass(stateOf(a))}></span>
-                            <span class="as-row-text">
-                                <span class="as-row-name">{a.display_name}{#if a.is_primary}<em class="as-tag">primary</em>{/if}</span>
-                                <span class="as-row-sub">{a.mount_point ?? "not set up"} · {stateLabel(stateOf(a))}</span>
-                            </span>
-                        </button>
-                    </li>
-                {/each}
-            </ul>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div tabindex="0" class="dropdown-content as-panel">
+    <ul class="as-list">
+        {#each accounts as a (a.id)}
+            <li>
+                <button class="as-row" class:as-selected={a.id === selected} onclick={() => pick(a.id)}>
+                    <span class={dotClass(stateOf(a))}></span>
+                    <span class="as-row-text">
+                        <span class="as-row-name">{a.display_name}{#if a.is_primary}<em class="as-tag">primary</em>{/if}</span>
+                        <span class="as-row-sub">{a.mount_point ?? "not set up"} · {stateLabel(stateOf(a))}</span>
+                    </span>
+                </button>
+            </li>
+        {/each}
+    </ul>
 
-            {#if current}
-                <div class="as-actions">
-                    <button class="as-act" disabled={busy} onclick={() => run(() => onstart(current.id))} title="Start or reconnect this account">
-                        <Icon class="as-act-icon" path={mdiPlay} /> Start
-                    </button>
-                    <button class="as-act" disabled={busy} onclick={() => run(() => onstop(current.id))} title="Stop this account and unmount its folder">
-                        <Icon class="as-act-icon" path={mdiStop} /> Stop
-                    </button>
-                    <button class="as-act" disabled={busy} onclick={() => run(() => onrestart(current.id))} title="Restart this account's daemon">
-                        <Icon class="as-act-icon" path={mdiRestart} /> Restart
-                    </button>
-                    {#if !current.is_primary}
-                        <button class="as-act as-danger" disabled={busy} onclick={() => { confirming = current.id; deleteCache = false; error = ""; }}>
-                            <Icon class="as-act-icon" path={mdiDelete} /> Remove
-                        </button>
-                    {/if}
-                </div>
-            {/if}
-
-            {#if confirming}
-                {@const target = accounts.find(a => a.id === confirming)}
-                {#if target}
-                    <div class="as-confirm">
-                        <p>Remove <strong>{target.display_name}</strong>?</p>
-                        <p class="as-note">Its folder is unmounted and its login is deleted. Files on the server are not touched.</p>
-                        <label class="as-check">
-                            <input type="checkbox" bind:checked={deleteCache} /> Also delete its cached files on this computer
-                        </label>
-                        <div class="as-confirm-btns">
-                            <button class="nc-btn-ghost" onclick={() => { confirming = null; }}>Cancel</button>
-                            <button
-                                class="nc-btn-primary as-remove"
-                                disabled={busy}
-                                onclick={() => run(async () => { await onremove(target.id, deleteCache); confirming = null; })}
-                            >Remove</button>
-                        </div>
-                    </div>
-                {/if}
-            {/if}
-
-            {#if error}
-                <p class="as-error">{error}</p>
-            {/if}
-
-            <button class="as-add" onclick={onadd}>
-                <Icon class="as-act-icon" path={mdiPlus} /> Add account…
+    {#if current}
+        <div class="as-actions">
+            <button class="as-act" disabled={busy} onclick={() => run(() => onstart(current.id))} title="Start or reconnect this account">
+                <Icon class="as-act-icon" path={mdiPlay} /> Start
             </button>
+            <button class="as-act" disabled={busy} onclick={() => run(() => onstop(current.id))} title="Stop this account and unmount its folder">
+                <Icon class="as-act-icon" path={mdiStop} /> Stop
+            </button>
+            <button class="as-act" disabled={busy} onclick={() => run(() => onrestart(current.id))} title="Restart this account's daemon">
+                <Icon class="as-act-icon" path={mdiRestart} /> Restart
+            </button>
+            {#if !current.is_primary}
+                <button class="as-act as-danger" disabled={busy} onclick={() => { confirming = current.id; deleteCache = false; error = ""; }}>
+                    <Icon class="as-act-icon" path={mdiDelete} /> Remove
+                </button>
+            {/if}
         </div>
-    </div>
+    {/if}
+
+    {#if confirming}
+        {@const target = accounts.find(a => a.id === confirming)}
+        {#if target}
+            <div class="as-confirm">
+                <p>Remove <strong>{target.display_name}</strong>?</p>
+                <p class="as-note">Its folder is unmounted and its login is deleted. Files on the server are not touched.</p>
+                <label class="as-check">
+                    <input type="checkbox" bind:checked={deleteCache} /> Also delete its cached files on this computer
+                </label>
+                <div class="as-confirm-btns">
+                    <button class="nc-btn-ghost" onclick={() => { confirming = null; }}>Cancel</button>
+                    <button
+                        class="nc-btn-primary as-remove"
+                        disabled={busy}
+                        onclick={() => run(async () => { await onremove(target.id, deleteCache); confirming = null; })}
+                    >Remove</button>
+                </div>
+            </div>
+        {/if}
+    {/if}
+
+    {#if error}
+        <p class="as-error">{error}</p>
+    {/if}
+
+    <button class="as-add" onclick={onadd}>
+        <Icon class="as-act-icon" path={mdiPlus} /> Add account…
+    </button>
+    <button class="as-add as-logout" onclick={onlogout}>
+        <Icon class="as-act-icon" path={mdiLogout} /> Log out
+    </button>
 </div>
 
 <style>
-.as-bar {
-    display: flex;
-    align-items: center;
-    height: 32px;
-    flex-shrink: 0;
-    padding: 0 10px 0 12px;
-    background: var(--nc-surface);
-    border-bottom: 1px solid var(--nc-border);
-}
-.as-drop { min-width: 0; max-width: 100%; }
-.as-trigger {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--nc-text);
-    min-width: 0;
-}
-.as-trigger:hover { color: var(--nc-accent); }
-.as-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:global(.as-chev) { width: 12px; height: 12px; flex-shrink: 0; }
-
+/* Anchored to the header (the user-name dropdown is position: static), spanning the
+   window, so a long server name never pushes the panel past the right edge. */
 .as-panel {
     z-index: 20;
-    width: min(360px, 92vw);
+    position: absolute;
+    top: 100%;
+    left: 8px;
+    right: 8px;
     margin-top: 4px;
     padding: 6px;
     background: var(--nc-bg);
@@ -243,4 +222,5 @@
     text-align: left;
 }
 .as-add:hover { background: var(--nc-surface); }
+.as-logout { margin-top: 0; border-top: none; color: var(--nc-text-2); }
 </style>

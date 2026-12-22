@@ -36,6 +36,12 @@ export function dotClass(state: string): string {
     return "nc-dot nc-dot-idle";
 }
 
+/** True for a state that wants the user's eye: offline, stopped, wiped, failing or degraded. */
+export function needsAttention(state: string): boolean {
+    return state === "offline" || state === "unmounted" || state === "wiped"
+        || state.startsWith("error:") || state.startsWith("degraded:");
+}
+
 /** A short human label for a state word. */
 export function stateLabel(state: string): string {
     switch (state) {

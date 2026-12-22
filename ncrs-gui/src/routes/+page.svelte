@@ -25,7 +25,7 @@
     import SettingsView from '../components/SettingsView.svelte';
     import AccountSwitcher from '../components/AccountSwitcher.svelte';
     import { getPluginComponent } from '../plugins/registry';
-    import { PRIMARY, avatarKey, pickAccount, type AccountEvent, type AccountView } from '../lib/accounts';
+    import { PRIMARY, avatarKey, needsAttention, pickAccount, type AccountEvent, type AccountView } from '../lib/accounts';
 
     // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -116,6 +116,10 @@
     let accountStates = $state<Record<string, string>>({});
     const isPrimary = $derived(selected === PRIMARY);
     const multi = $derived(accounts.length > 1);
+    // Another account is offline, stopped or failing: the switcher is closed, so say so on its trigger.
+    const othersNeedAttention = $derived(
+        accounts.some(a => a.id !== selected && needsAttention(accountStates[a.id] ?? a.state)),
+    );
 
     let cachedAvatar = $state<string | null>(readCachedAvatar(rememberedAccount() ?? PRIMARY));
     let activeView = $state<View>("notifications");
@@ -445,12 +449,27 @@
 
             <!-- Username + server info -->
             <div class="nc-user-block">
-                <div class="dropdown dropdown-start">
+                <div class="dropdown dropdown-start" class:nc-drop-static={multi}>
                     <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
-                    <h1 tabindex="0" role="button" class="nc-username">
+                    <h1 tabindex="0" role="button" class="nc-username" title={multi ? "Switch account" : ""}>
                         {userInfo?.username ?? "—"}
                         <Icon class="nc-chevron-icon" path={mdiChevronDown} />
+                        {#if othersNeedAttention}<span class="nc-dot nc-dot-error nc-attn" title="Another account needs attention"></span>{/if}
                     </h1>
+                    {#if multi}
+                        <AccountSwitcher
+                            {accounts}
+                            {selected}
+                            states={accountStates}
+                            onselect={selectAccount}
+                            onadd={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}
+                            onstart={startAccount}
+                            onstop={stopAccount}
+                            onrestart={restartAccount}
+                            onremove={removeAccount}
+                            onlogout={doLogout}
+                        />
+                    {:else}
                     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <ul tabindex="0" class="dropdown-content menu bg-base-100 rounded-box z-1 min-w-[13rem] w-max max-w-xs p-2 shadow-sm">
                         <li><button onclick={() => false}>
@@ -460,13 +479,12 @@
                         <li><button onclick={doLogout}>
                             <Icon class="w-4 h-4 mr-2" path={mdiLogout} /> Log out
                         </button></li>
-                        {#if !multi}
-                            <!-- With one account the switcher stays hidden; this is the way to add another. -->
-                            <li><button onclick={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}>
-                                <Icon class="w-4 h-4 mr-2" path={mdiPlus} /> Add account…
-                            </button></li>
-                        {/if}
+                        <!-- With one account the switcher is not shown; this is the way to add another. -->
+                        <li><button onclick={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}>
+                            <Icon class="w-4 h-4 mr-2" path={mdiPlus} /> Add account…
+                        </button></li>
                     </ul>
+                    {/if}
                 </div>
                 {#if userInfo?.server_url}
                     <p class="nc-server-label">{stripProtocol(userInfo.server_url)}</p>
@@ -539,21 +557,6 @@
                 <Icon class="nc-icon" path={mdiClose} />
             </button>
         </header>
-
-        <!-- ── Account switcher (only with more than one account) ──────── -->
-        {#if multi}
-            <AccountSwitcher
-                {accounts}
-                {selected}
-                states={accountStates}
-                onselect={selectAccount}
-                onadd={() => { activeView = "add-account"; (document.activeElement as HTMLElement | null)?.blur(); }}
-                onstart={startAccount}
-                onstop={stopAccount}
-                onrestart={restartAccount}
-                onremove={removeAccount}
-            />
-        {/if}
 
         <!-- ── Sync status strip ────────────────────────────────────────── -->
         <SyncProgressView {syncState} {transfers} {storage} onremount={handleRemount} onlogout={handleLogout} onsettings={() => { activeView = "settings"; }} />
@@ -681,6 +684,7 @@
     background: var(--nc-surface);
     border-bottom: 1px solid var(--nc-border);
     gap: 0;
+    position: relative; /* the account panel is anchored to the header */
 }
 
 .nc-avatar-wrap {
@@ -743,6 +747,9 @@
     transition: color 0.1s;
 }
 .nc-username:hover { color: var(--nc-accent); }
+/* Lets the account panel span the header instead of hanging off the name. */
+.nc-drop-static { position: static; }
+.nc-attn { width: 7px; height: 7px; margin-left: 3px; }
 
 :global(.nc-chevron-icon) { width: 12px; height: 12px; flex-shrink: 0; }
 
