@@ -293,8 +293,11 @@ impl HttpClients {
         }
     }
 
-    /// The HTTP/2 client, for the mount-time probe that decides whether to
-    /// demote.
+    /// The plain TCP (HTTP/2) client: the mount-time probe that decides whether to
+    /// demote, and the one-off preview and asset fetches. A request stamped
+    /// HTTP/3 stays on QUIC through redirects, so a preview that redirects to
+    /// an image host that does not speak QUIC would fail; these never go
+    /// through the QUIC client.
     pub fn h2(&self) -> DavClient {
         DavClient { client: self.h2.clone(), version: None, timeout: None }
     }

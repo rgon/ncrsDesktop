@@ -5610,7 +5610,7 @@ impl NextCloudFs {
                 let mtime = std::fs::metadata(&mount_path).ok()
                     .and_then(|m| m.modified().ok());
                 crate::preview::prefetch_thumbnail(
-                    &conn.clients.get(),
+                    &conn.clients.h2(),
                     &conn.base_url,
                     &conn.creds,
                     &conn.mount_point,
@@ -6887,7 +6887,7 @@ impl NextCloudFs {
                             let submitted = bg::THUMB.submit(move || {
                                 thread::sleep(Duration::from_millis(200));
                                 preview::prefetch_directory_thumbnails(
-                                    &conn2.clients.get(),
+                                    &conn2.clients.h2(),
                                     &conn2.base_url,
                                     &conn2.creds,
                                     &conn2.mount_point,

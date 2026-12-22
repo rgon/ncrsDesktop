@@ -2722,6 +2722,45 @@ password: "pass"
         format!("http://{}/", addr)
     }
 
+    /// A one-shot server: answers its first request with `response` verbatim and
+    /// counts the requests it served.
+    fn one_shot_server(response: String) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{}/", addr), hits)
+    }
+
+    #[test]
+    fn the_plain_client_follows_a_preview_redirect_to_another_host() {
+        // The preview call answers 302 to an image host (imagor) on another origin; the plain TCP
+        // client used for previews must follow it. (A real HTTP/3 redirect cannot be tested
+        // without QUIC; that is why the preview path never uses the QUIC client.)
+        let (target, target_hits) = one_shot_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+        );
+        let (origin, origin_hits) = one_shot_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}resized.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target
+        ));
+        let clients = test_clients(true);
+        let resp = clients.h2().get(format!("{}core/preview", origin)).send().expect("redirect followed");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().unwrap(), "ok");
+        assert_eq!(origin_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// The scripted server answers the constructor's credential probe with the
     /// script's first entry; `check_reachability` consumes the rest.
     fn scripted_backend(url: &str) -> crate::nextcloud::NextcloudBackend {

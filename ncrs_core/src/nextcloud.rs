@@ -935,7 +935,7 @@ impl HasPreviews for NextcloudBackend {
     ) {
         let fileid = self.file_id(entry);
         preview::prefetch_thumbnail(
-            &self.clients.get(),
+            &self.clients.h2(),
             &self.base_url,
             &self.creds,
             mount_point,
@@ -964,7 +964,7 @@ impl HasPreviews for NextcloudBackend {
         // active_streams check is a FUSE-layer concern, passed as 0 here
         let zero = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         preview::prefetch_directory_thumbnails(
-            &self.clients.get(),
+            &self.clients.h2(),
             &self.base_url,
             &self.creds,
             mount_point,
