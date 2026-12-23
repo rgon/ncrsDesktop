@@ -151,9 +151,7 @@ The container runs without `--privileged`: `--cap-add SYS_ADMIN --device
 cgroup2 tree read-write before exec'ing `/sbin/init`. No host path is mounted.
 The unit's daemon logs at `warn` by default; the test sets `RUST_LOG=info` in
 the user manager's environment (`systemctl --user set-environment`) to see the
-hand-off lines. It is not in CI yet. The e2e job already has what it needs to build and
-start it (Docker with `SYS_ADMIN` + `/dev/fuse`, the prebuilt `.deb`), and it
-would add about two minutes, but two things are unverified there: systemd
-booting in the runner's Docker (cgroup2 remount), and the runner's kernel —
-the watchdog step needs `FUSE_NOTIFY_RESEND` (Linux 6.9+); on an older kernel
-the in-flight read stays blocked and that step fails.
+hand-off lines. CI runs it as the
+`e2e-systemd` job, outside the release job's `needs`. Its watchdog step needs
+`FUSE_NOTIFY_RESEND` (Linux 6.9+); on an older runner kernel the in-flight read
+stays blocked and that step fails.
