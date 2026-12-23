@@ -2774,6 +2774,47 @@ password: "pass"
         .expect("constructor probe against the scripted server")
     }
 
+    fn try_backend(url: &str) -> Result<crate::nextcloud::NextcloudBackend, String> {
+        crate::nextcloud::NextcloudBackend::new(
+            url.to_string(),
+            url.to_string(),
+            crate::auth::Credentials::Basic { username: "u".into(), password: "p".into() },
+            test_clients(false),
+        )
+    }
+
+    #[test]
+    fn a_server_that_is_down_at_mount_time_mounts_offline_and_recovers() {
+        use crate::backend::{CloudBackend, ReachabilityStatus};
+        for script in [&[502u16, 207][..], &[503, 207], &[504, 207]] {
+            let url = scripted_server(script);
+            let backend = try_backend(&url).expect("an outage must not fail the mount");
+            assert!(backend.unreachable_at_start().is_some(), "script {:?}", script);
+            assert_eq!(backend.check_reachability(Duration::from_secs(5)), ReachabilityStatus::Reachable);
+        }
+        // Nothing listening at all.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let backend = try_backend(&format!("http://127.0.0.1:{}", port)).expect("no answer must not fail the mount");
+        assert_eq!(backend.unreachable_at_start(), Some("server unreachable"));
+    }
+
+    #[test]
+    fn a_server_answering_500_at_mount_time_mounts_online() {
+        let url = scripted_server(&[500]);
+        assert_eq!(try_backend(&url).unwrap().unreachable_at_start(), None);
+    }
+
+    #[test]
+    fn rejected_credentials_and_bad_configuration_still_fail_the_mount() {
+        for (script, needle) in [(&[401u16][..], "credentials rejected"), (&[403], "credentials rejected"), (&[404], "HTTP 404")] {
+            let url = scripted_server(script);
+            let err = try_backend(&url).err().expect("must refuse to mount");
+            assert!(err.contains(needle), "{:?}: {}", script, err);
+        }
+        assert!(try_backend("not a url").is_err());
+        assert!(try_backend("ftp://example.com/dav").is_err());
+    }
+
     #[test]
     fn a_single_failed_probe_is_retried_not_believed() {
         use crate::backend::{CloudBackend, ReachabilityStatus};

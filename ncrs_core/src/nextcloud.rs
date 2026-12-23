@@ -12,7 +12,7 @@ use crate::backend::{
 use crate::{notifications, preview, propfind, search, webdav_ops};
 
 /// Timeout for the credential probe run once at startup.
-const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pause between the connectivity probe's first failure and its one retry.
 /// Long enough for a fresh QUIC dial to escape whatever killed the first
@@ -49,6 +49,31 @@ pub struct NextcloudBackend {
     webdav_url: String,
     creds: Credentials,
     clients: crate::http_clients::HttpClients,
+    /// Why the mount-time probe got no usable answer, when the mount came up anyway.
+    unreachable_at_start: Option<String>,
+    /// No answer has arrived yet, so whether HTTP/3 works is still open.
+    transport_unjudged: AtomicBool,
+}
+
+/// What the mount-time probe's failure means for the mount.
+#[derive(Debug, PartialEq, Eq)]
+enum StartVerdict {
+    /// The server answered, only badly: mount online.
+    Online,
+    /// An outage: mount offline and keep trying.
+    Offline,
+    /// Waiting cannot fix it: refuse to mount.
+    Refuse,
+}
+
+fn start_verdict(failure: &propfind::ProbeFailure) -> StartVerdict {
+    match failure.code {
+        // A certificate we do not trust stays untrusted however long we wait.
+        0 if failure.cause.to_ascii_lowercase().contains("certificate") => StartVerdict::Refuse,
+        code if answered_while_overloaded(code) => StartVerdict::Online,
+        0 | 408 | 500..=599 => StartVerdict::Offline,
+        _ => StartVerdict::Refuse,
+    }
 }
 
 impl NextcloudBackend {
@@ -69,7 +94,17 @@ impl NextcloudBackend {
         // full listing of the account root, fetched and then thrown away. On a
         // large root that measured 4.5 s of blocking startup before the mount
         // came up, and the listing was not even kept.
-        let mut startup = propfind::propfind_status(
+        //
+        // Only a problem that waiting cannot fix fails the mount. An unreachable
+        // server, or a proxy answering for one that is down, mounts offline: the
+        // cache is served and the connectivity monitor brings it online. Failing
+        // there left no mount at all, and lost the one a restart handed over.
+        let parsed = url::Url::parse(&webdav_url)
+            .map_err(|e| format!("WebDAV connect failed: invalid server URL: {}", e))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("WebDAV connect failed: invalid server URL".to_string());
+        }
+        let mut startup = propfind::propfind_probe(
             &clients.get(),
             &webdav_url,
             &creds,
@@ -85,8 +120,8 @@ impl NextcloudBackend {
         // itself at startup, a later failure means the network is down and
         // HTTP/2 would fail just the same — that is the connectivity monitor's
         // outage handling, not a transport problem.
-        if matches!(startup, Err(0)) && clients.http3_active() {
-            startup = propfind::propfind_status(
+        if matches!(startup, Err(propfind::ProbeFailure { code: 0, .. })) && clients.http3_active() {
+            startup = propfind::propfind_probe(
                 &clients.h2(),
                 &webdav_url,
                 &creds,
@@ -97,13 +132,64 @@ impl NextcloudBackend {
                 clients.demote();
             }
         }
-        startup.map_err(|code| match code {
-            0 => "WebDAV connect failed: server unreachable".to_string(),
-            401 | 403 => format!("WebDAV connect failed: credentials rejected (HTTP {})", code),
-            other => format!("WebDAV connect failed: HTTP {}", other),
-        })?;
+        let mut unreachable_at_start = None;
+        let mut transport_unjudged = false;
+        if let Err(failure) = startup {
+            let why = match failure.code {
+                0 => "server unreachable".to_string(),
+                code => format!("HTTP {}", code),
+            };
+            match start_verdict(&failure) {
+                StartVerdict::Online => log::warn!("mounting although the server answered {}", why),
+                StartVerdict::Offline => {
+                    log::warn!("mounting offline: {} {}", why, failure.cause);
+                    transport_unjudged = failure.code == 0 || clients.http3_active();
+                    unreachable_at_start = Some(why);
+                }
+                StartVerdict::Refuse => {
+                    return Err(match failure.code {
+                        0 => format!("WebDAV connect failed: {}", failure.cause),
+                        401 | 403 => format!("WebDAV connect failed: credentials rejected (HTTP {})", failure.code),
+                        code => format!("WebDAV connect failed: HTTP {}", code),
+                    });
+                }
+            }
+        }
 
-        Ok(NextcloudBackend { base_url, webdav_url, creds, clients })
+        Ok(NextcloudBackend {
+            base_url,
+            webdav_url,
+            creds,
+            clients,
+            unreachable_at_start,
+            transport_unjudged: AtomicBool::new(transport_unjudged),
+        })
+    }
+
+    /// Why the server could not be reached at mount time, if it could not.
+    pub fn unreachable_at_start(&self) -> Option<&str> {
+        self.unreachable_at_start.as_deref()
+    }
+
+    /// The mount-time transport judgement, run again by the monitor's probes until
+    /// one gets an answer: a mount that came up offline never made it.
+    fn judge_transport(&self, timeout: Duration) {
+        if !self.transport_unjudged.load(Ordering::Relaxed) {
+            return;
+        }
+        let probe = |client: &crate::http_clients::DavClient| {
+            propfind::propfind_status(client, &self.webdav_url, &self.creds, Path::new("/"), timeout)
+        };
+        match probe(&self.clients.get()) {
+            Err(0) if self.clients.http3_active() => {
+                if probe(&self.clients.h2()).is_ok() {
+                    self.clients.demote();
+                    self.transport_unjudged.store(false, Ordering::Relaxed);
+                }
+            }
+            Ok(()) => self.transport_unjudged.store(false, Ordering::Relaxed),
+            Err(_) => {}
+        }
     }
 
     pub fn new_offline(
@@ -112,7 +198,14 @@ impl NextcloudBackend {
         creds: Credentials,
         clients: crate::http_clients::HttpClients,
     ) -> Self {
-        NextcloudBackend { base_url, webdav_url, creds, clients }
+        NextcloudBackend {
+            base_url,
+            webdav_url,
+            creds,
+            clients,
+            unreachable_at_start: None,
+            transport_unjudged: AtomicBool::new(false),
+        }
     }
 
     fn webdav_file_url(&self, remote_path: &Path) -> String {
@@ -430,6 +523,7 @@ impl CloudBackend for NextcloudBackend {
 
     fn check_reachability(&self, timeout: Duration) -> crate::backend::ReachabilityStatus {
         use crate::backend::ReachabilityStatus;
+        self.judge_transport(timeout);
         let probe = |client: &crate::http_clients::DavClient| {
             propfind::propfind_status(client, &self.webdav_url, &self.creds, Path::new("/"), timeout)
         };
