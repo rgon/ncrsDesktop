@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.97](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.96...ncrs-v0.1.97) (2026-12-23)
+
+
+### Bug Fixes
+
+* **core:** a server that is down at mount time no longer fails the mount: it comes up offline and goes online when the server answers ([8052946](https://github.com/rgon/ncrsDesktop/commit/8052946de4a3c9a813e666df215d50371a764989))
+* **gui:** a mount that fails to start says why, in the app and as a notification, and a manual remount is not refused by an old start limit ([6a3ec36](https://github.com/rgon/ncrsDesktop/commit/6a3ec3602cb51f59b60161a9721397f1ae174390))
+* **packaging:** installing or upgrading moves running daemons onto the new binary with their mounts kept, and the GUI asks to be reopened ([f2ac7bc](https://github.com/rgon/ncrsDesktop/commit/f2ac7bc306c6ecd12c2f9c9ab26dd6bf768e6dcc))
+* **preview:** thumbnails appear after one listing: notify the file manager with an event it watches, retry transient failures and fetch each preview once ([270ae34](https://github.com/rgon/ncrsDesktop/commit/270ae343614b0060b6c9c7edd064f4a8fbcf9801))
+
 ## [0.1.96](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.95...ncrs-v0.1.96) (2026-12-23)
 
 
