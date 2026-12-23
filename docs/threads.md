@@ -47,7 +47,7 @@ graph LR
 | `notify` | 1 | 8192 | dropped (entry times out) | every `inval_inode` / `inval_entry` / `delete` to the kernel |
 | `ipc` | 64 | 0 | connection closed | one per connected IPC client |
 | `housekeeping` | 3 | 16 | disarmed, retried later | dir-cache saver, journal replay, reconnect revalidation |
-| `thumb` | 2 | 64 | dropped | thumbnail prefetch batches, with their retry rounds and settle pass |
+| `thumb` | 2 | 64 | dropped | workers draining the thumbnail backlog (`thumb_backlog.rs`): one job per worker, which runs queued folders until none is left |
 | `user` | 4 | 4096 | dropped | IPC-requested KEEP / PREFETCH |
 | `chunk` | 2 | 1024 | sent with the rest at close (disk low: inline in `write`) | early chunk PUTs of large files still being written, one chunk per job (`run_chunk_pump`); each takes a `Throttle` slot |
 

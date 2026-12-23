@@ -28,6 +28,9 @@ pub const DEFAULT_LISTINGS_PER_SEC: u32 = 10;
 pub const MAX_WAIT: Duration = Duration::from_secs(2);
 /// A process causing more uncached listings than this per minute is a walker.
 pub const WALKER_PER_MIN: u32 = 60;
+/// Graphical file managers: they show thumbnails however many folders they list
+/// (Nautilus lists every subfolder for its item counts).
+const FILE_MANAGERS: &[&str] = &["nautilus", "nemo", "caja", "thunar", "Thunar", "dolphin", "kioworker", "pcmanfm", "pcmanfm-qt"];
 /// Processes remembered at once; the least recently seen are dropped.
 const MAX_TRACKED: usize = 256;
 const WARN_EVERY: Duration = Duration::from_secs(600);
@@ -217,6 +220,15 @@ pub fn process_chain(pid: u32) -> String {
     }
 }
 
+/// True when `pid`, a process or one of its threads, belongs to a file manager.
+pub fn is_file_manager(pid: u32) -> bool {
+    // A FUSE request carries the thread's id, and a thread may be named after its job.
+    let status = std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
+    let tgid = status.lines().find_map(|l| l.strip_prefix("Tgid:")).and_then(|v| v.trim().parse::<u32>().ok());
+    let comm = std::fs::read_to_string(format!("/proc/{}/comm", tgid.unwrap_or(pid))).unwrap_or_default();
+    FILE_MANAGERS.contains(&comm.trim())
+}
+
 fn proc_start_time(pid: u32) -> Option<u64> {
     proc_stat_field(pid, 22)?.parse().ok()
 }
@@ -235,6 +247,11 @@ mod tests {
     use super::*;
 
     const PID: u32 = 1; // never tracked as "own"; its /proc entry always exists
+
+    #[test]
+    fn a_test_binary_is_not_a_file_manager() {
+        assert!(!is_file_manager(std::process::id()));
+    }
 
     #[test]
     fn a_burst_is_free_then_the_rate_is_limited() {

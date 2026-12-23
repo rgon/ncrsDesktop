@@ -229,6 +229,14 @@ fn is_negatively_cached(fileid: u64) -> bool {
     cache.get(&fileid).is_some_and(|expiry| Instant::now() < *expiry)
 }
 
+/// True when the file is left alone for a short while only: a later round is due another try. (An hour-long entry in
+/// its last minute counts too, which costs one extra round.)
+fn is_waiting_out_failure(fileid: u64) -> bool {
+    let cache = negative_cache().lock().unwrap();
+    let now = Instant::now();
+    cache.get(&fileid).is_some_and(|expiry| now < *expiry && *expiry - now <= TRANSIENT_CACHE_TTL)
+}
+
 fn mark_negative(fileid: u64, ttl: Duration) {
     let mut cache = negative_cache().lock().unwrap();
     let now = Instant::now();
@@ -636,7 +644,7 @@ pub fn on_thumbnailer_refused(
     let _ = fetch_missing(server, remote_path, mtime, fileid, API_TIMEOUT);
 }
 
-type Entry = (PathBuf, Option<SystemTime>, bool, Option<u64>);
+pub(crate) type Entry = (PathBuf, Option<SystemTime>, bool, Option<u64>);
 
 /// A directory entry whose fetch failed in a way worth another try.
 struct Failed<'a> {
@@ -705,18 +713,21 @@ fn with_retries<T>(mut failed: Vec<T>, delays: &[Duration], budget: Duration, mu
     failed
 }
 
-/// `fetch_group` plus the retry rounds, keeping the group's own width and pacing.
-fn fetch_with_retries(server: Server, entries: &[&Entry], width: usize, gap: Duration, active_streams: &AtomicUsize) {
+/// `fetch_group` plus the retry rounds, keeping the group's own width and pacing. Returns how many files still failed
+/// in a way worth another try later.
+fn fetch_with_retries(server: Server, entries: &[&Entry], width: usize, gap: Duration, active_streams: &AtomicUsize) -> usize {
     let failed = fetch_group(server, entries, width, gap, API_TIMEOUT, active_streams);
     let left = with_retries(failed, &RETRY_DELAYS, RETRY_BUDGET, |failed| {
         let again: Vec<&Entry> = failed.iter().map(|f| f.entry).collect();
         fetch_group(server, &again, width, gap, RETRY_API_TIMEOUT, active_streams)
     });
+    let still_failing = left.len();
     for f in left {
         if let Some(ttl) = f.error.ttl() {
             mark_negative(f.fileid, ttl);
         }
     }
+    still_failing
 }
 
 /// Catches a file manager that recorded a failure after its thumbnail had arrived, or missed the nudge sent then
@@ -732,23 +743,41 @@ fn settle(mount_point: &Path, entries: &[Entry]) {
     }
 }
 
-pub fn prefetch_directory_thumbnails(
+/// Fetches a folder's missing thumbnails. Returns how many files failed transiently: worth another round later.
+pub(crate) fn prefetch_directory_thumbnails(
     client: &crate::http_clients::DavClient,
     base: &str,
     creds: &crate::auth::Credentials,
     mount_point: &Path,
     entries: &[Entry],
     active_streams: &Arc<AtomicUsize>,
-) {
+) -> usize {
     let server = Server { client, base, creds, mount_point };
+    // Only what there is something to ask for: a later round over the same folder must not sit through the pauses
+    // for files that are already done. A file still waiting out a transient failure (perhaps an earlier round's) is
+    // counted, so the folder comes back for it.
+    let mut waiting_out = 0;
+    let wanted: Vec<&Entry> = entries.iter()
+        .filter(|(path, _, has_preview, fileid)| {
+            let previewable = *has_preview || is_raw_image(path) || (is_previewable(path) && !is_audio(path));
+            if !previewable || missing_sizes(&file_uri(mount_point, path)).is_empty() {
+                return false;
+            }
+            if fileid.is_some_and(is_negatively_cached) {
+                waiting_out += usize::from(fileid.is_some_and(is_waiting_out_failure));
+                return false;
+            }
+            true
+        })
+        .collect();
     // nc:has-preview=true → server already has a cached preview, request is fast.
-    let server_cached: Vec<_> = entries.iter()
+    let server_cached: Vec<&Entry> = wanted.iter().copied()
         .filter(|(_, _, has_preview, _)| *has_preview)
         .collect();
 
     // RAW files the server hasn't pre-cached: on-demand ImageMagick decoding is
     // expensive. Keep them separate so they don't saturate PHP workers.
-    let on_demand_raw: Vec<_> = entries.iter()
+    let on_demand_raw: Vec<&Entry> = wanted.iter().copied()
         .filter(|(path, _, has_preview, _)| !*has_preview && is_raw_image(path))
         .collect();
 
@@ -760,26 +789,27 @@ pub fn prefetch_directory_thumbnails(
     // already found embedded cover art, which is exactly what has_preview=true
     // reports (handled in the fast path above). Attempting one on-demand for
     // audio without has_preview is a guaranteed 404.
-    let on_demand_previewable: Vec<_> = entries.iter()
+    let on_demand_previewable: Vec<&Entry> = wanted.iter().copied()
         .filter(|(path, _, has_preview, _)| !*has_preview && !is_raw_image(path) && !is_audio(path) && is_previewable(path))
         .collect();
 
-    let had_work = entries.iter().any(|(path, ..)| {
+    let had_work = !wanted.is_empty() || entries.iter().any(|(path, ..)| {
         let uri = file_uri(mount_point, path);
-        !missing_sizes(&uri).is_empty() || !fail_entries(&uri).is_empty()
+        !fail_entries(&uri).is_empty() && missing_sizes(&uri).is_empty()
     });
 
     // ── Fast path: server-cached previews (batch, short gap) ────────────────
-    fetch_with_retries(server, &server_cached, THUMB_BATCH, Duration::from_millis(THUMB_BATCH_GAP_MS), active_streams);
+    let mut failed = fetch_with_retries(server, &server_cached, THUMB_BATCH, Duration::from_millis(THUMB_BATCH_GAP_MS), active_streams);
     // ── Slow path RAW: expensive ImageMagick decoding, one at a time ────────────
-    fetch_with_retries(server, &on_demand_raw, 1, Duration::from_secs(RAW_THUMB_INTERVAL_SECS), active_streams);
+    failed += fetch_with_retries(server, &on_demand_raw, 1, Duration::from_secs(RAW_THUMB_INTERVAL_SECS), active_streams);
     // ── Slow path other (PDF, video, audio): cheaper server-side, tighter gap ──
-    fetch_with_retries(server, &on_demand_previewable, 1,
+    failed += fetch_with_retries(server, &on_demand_previewable, 1,
         Duration::from_millis(ON_DEMAND_PREVIEWABLE_INTERVAL_MS), active_streams);
 
     if had_work {
         settle(mount_point, entries);
     }
+    waiting_out + failed
 }
 
 #[cfg(test)]
@@ -872,6 +902,14 @@ mod tests {
         assert!(!is_negatively_cached(fileid));
         mark_negative(fileid, NEGATIVE_CACHE_TTL);
         assert!(is_negatively_cached(fileid));
+    }
+
+    #[test]
+    fn only_a_short_entry_is_waiting_out_a_failure() {
+        mark_negative(900_000_003, TRANSIENT_CACHE_TTL);
+        mark_negative(900_000_004, NEGATIVE_CACHE_TTL);
+        assert!(is_waiting_out_failure(900_000_003));
+        assert!(!is_waiting_out_failure(900_000_004));
     }
 
     #[test]

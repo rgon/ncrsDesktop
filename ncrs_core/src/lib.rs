@@ -32,6 +32,7 @@ pub mod propfind;
 pub mod remote_wipe;
 pub mod search;
 pub mod start_report;
+mod thumb_backlog;
 mod passthrough_broker;
 mod seccomp_harden;
 pub mod webdav_ops;
@@ -4699,6 +4700,81 @@ fn prefetch_list_dir(conn: &ConnInfo, cache: &Mutex<FsCache>, path: &Path) {
 const PREFETCH_CHAIN_DEPTH: u32 = 1;
 const PREFETCH_CHAIN_THRESHOLD: usize = 60;
 
+/// A `thumb` worker that runs the backlog's folders until none is left.
+fn start_thumb_worker(
+    thumbs: &Arc<thumb_backlog::ThumbBacklog<preview::Entry>>,
+    conn: &Arc<ConnInfo>,
+    cache: &Arc<Mutex<FsCache>>,
+) {
+    let (backlog, conn, cache) = (thumbs.clone(), conn.clone(), cache.clone());
+    let submitted = bg::THUMB.submit(move || {
+        backlog.drain(
+            || conn.shutdown.load(Ordering::Relaxed),
+            // Thumbnails are the most expendable work there is: they wait while the server cannot take it.
+            || {
+                conn.breaker.is_open(Instant::now())
+                    || conn.is_offline.load(Ordering::Relaxed)
+                    || conn.paused.load(Ordering::Relaxed)
+            },
+            |dir, listed| {
+                thread::sleep(Duration::from_millis(200));
+                let (current, streaming) = thumb_listing(&cache, dir);
+                let failed = preview::prefetch_directory_thumbnails(
+                    &conn.clients.h2(),
+                    &conn.base_url,
+                    &conn.creds,
+                    &conn.mount_point,
+                    current.as_deref().unwrap_or(listed),
+                    &conn.active_streams,
+                );
+                if streaming {
+                    thumb_backlog::Outcome::Streaming
+                } else if failed > 0 {
+                    thumb_backlog::Outcome::Retry
+                } else {
+                    thumb_backlog::Outcome::Done
+                }
+            },
+        );
+    });
+    if submitted.is_err() {
+        // The folder stays queued; the next listing asks for a worker again.
+        thumbs.worker_gone();
+    }
+}
+
+/// The files of `dir` as the cache has them now, if it does, and whether its listing is still arriving.
+fn thumb_listing(cache: &Mutex<FsCache>, dir: &Path) -> (Option<Vec<preview::Entry>>, bool) {
+    let mut c = cache.safe_lock();
+    // Only drains what has arrived: finishing the fetch, and reporting its failure, belong to the listing's readers.
+    let streaming = match c.pending_dirs.get_mut(dir) {
+        Some(p) => loop {
+            match p.rx.try_recv() {
+                Ok(entry) => p.entries.push(entry),
+                Err(mpsc::TryRecvError::Empty) => break true,
+                Err(mpsc::TryRecvError::Disconnected) => break false,
+            }
+        },
+        None => false,
+    };
+    let listed: Option<&[RemoteEntry]> = match c.pending_dirs.get(dir) {
+        Some(p) if streaming || !p.entries.is_empty() => Some(&p.entries),
+        _ => c.dir_cache.get(dir).map(|e| &e.files[..]),
+    };
+    let candidates = listed.map(|files| {
+        files.iter()
+            .filter(|e| !e.is_dir)
+            .filter_map(|e| {
+                let path = dir.join(e.path.file_name()?.to_str()?);
+                let name = path.file_name()?.to_str()?;
+                (!is_gio_temp_file(name) && path != trackerignore_path())
+                    .then(|| (path.clone(), e.modified, e.ext.flag("has_preview"), e.ext.int("fileid")))
+            })
+            .collect()
+    });
+    (candidates, streaming)
+}
+
 // Start a background streaming PROPFIND for `path` without blocking.
 // Uses pending_dirs so any concurrent READDIR joins the in-flight fetch
 // rather than starting a duplicate request. When `chain_depth > 0` and the
@@ -5010,7 +5086,7 @@ pub struct NextCloudFs {
     read_ahead_bytes: usize,
     cache_streamed_reads: bool,
     exclude_folders: HashSet<PathBuf>,
-    thumb_inflight: Arc<Mutex<HashSet<PathBuf>>>,
+    thumbs: Arc<thumb_backlog::ThumbBacklog<preview::Entry>>,
     cleanup_stale_gio_temps: bool,
 }
 
@@ -5277,7 +5353,7 @@ impl NextCloudFs {
             read_ahead_bytes: options.read_ahead_bytes,
             cache_streamed_reads: options.cache_streamed_reads,
             exclude_folders,
-            thumb_inflight: Arc::new(Mutex::new(HashSet::new())),
+            thumbs: Arc::new(thumb_backlog::ThumbBacklog::new(bg::THUMB_WORKERS)),
             cleanup_stale_gio_temps: options.cleanup_stale_gio_temps,
         })
     }
@@ -6473,7 +6549,7 @@ impl NextCloudFs {
         let conn = self.conn.clone();
         let aggressive_prefetch = self.aggressive_prefetch;
         let exclude_folders = self.exclude_folders.clone();
-        let thumb_inflight = self.thumb_inflight.clone();
+        let thumbs = self.thumbs.clone();
         let cleanup_stale_gio_temps = self.cleanup_stale_gio_temps;
         let elog = self.error_log.clone();
         let notifier_slot = self.notifier_slot.clone();
@@ -6894,34 +6970,13 @@ impl NextCloudFs {
                         }
                     }
 
-                    // Thumbnails are the most expendable work there is: skip them
-                    // outright while the server is failing requests.
-                    if offset == 0 && !thumb_candidates.is_empty() && !conn.breaker.is_open(Instant::now())
-                        && !conn.walkers.is_walker(pid, Instant::now())
+                    // A listing still streaming in may have no file in this part of it yet.
+                    let streaming = cache.safe_lock().pending_dirs.contains_key(&path);
+                    if offset == 0 && (!thumb_candidates.is_empty() || streaming)
+                        && (!conn.walkers.is_walker(pid, Instant::now()) || walkers::is_file_manager(pid))
+                        && thumbs.push(path.clone(), thumb_candidates, Instant::now())
                     {
-                        let already = {
-                            let mut inf = thumb_inflight.safe_lock();
-                            !inf.insert(path.clone())
-                        };
-                        if !already {
-                            let conn2 = conn.clone();
-                            let (inflight2, path2) = (thumb_inflight.clone(), path.clone());
-                            let submitted = bg::THUMB.submit(move || {
-                                thread::sleep(Duration::from_millis(200));
-                                preview::prefetch_directory_thumbnails(
-                                    &conn2.clients.h2(),
-                                    &conn2.base_url,
-                                    &conn2.creds,
-                                    &conn2.mount_point,
-                                    &thumb_candidates,
-                                    &conn2.active_streams,
-                                );
-                                inflight2.safe_lock().remove(&path2);
-                            });
-                            if submitted.is_err() {
-                                thumb_inflight.safe_lock().remove(&path);
-                            }
-                        }
+                        start_thumb_worker(&thumbs, &conn, &cache);
                     }
                 }
                 Err(e) => {
