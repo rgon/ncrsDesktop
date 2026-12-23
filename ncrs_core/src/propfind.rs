@@ -135,6 +135,27 @@ pub fn propfind_status(
     path: &std::path::Path,
     timeout: Duration,
 ) -> Result<(), u16> {
+    propfind_probe(client, webdav_url, creds, path, timeout).map_err(|f| f.code)
+}
+
+/// Why a [`propfind_probe`] failed.
+#[derive(Debug)]
+pub struct ProbeFailure {
+    /// The HTTP status, or 0 when no answer arrived.
+    pub code: u16,
+    /// The transport error and its sources, when `code` is 0.
+    pub cause: String,
+}
+
+/// [`propfind_status`] keeping the transport error, for the mount-time probe,
+/// which has to tell an unreachable server from one it can never talk to.
+pub fn propfind_probe(
+    client: &crate::http_clients::DavClient,
+    webdav_url: &str,
+    creds: &crate::auth::Credentials,
+    path: &std::path::Path,
+    timeout: Duration,
+) -> Result<(), ProbeFailure> {
     let url = build_url(webdav_url, path);
     let resp = creds.apply(client
         .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
@@ -143,13 +164,22 @@ pub fn propfind_status(
         .header("Content-Type", "application/xml"))
         .body(PROPFIND_ETAG_BODY)
         .send()
-        .map_err(|_| 0u16)?;
+        .map_err(|e| {
+            let mut cause = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(inner) = source {
+                cause.push_str(": ");
+                cause.push_str(&inner.to_string());
+                source = inner.source();
+            }
+            ProbeFailure { code: 0, cause }
+        })?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::MULTI_STATUS || status.is_success() {
         Ok(())
     } else {
-        Err(status.as_u16())
+        Err(ProbeFailure { code: status.as_u16(), cause: String::new() })
     }
 }
 

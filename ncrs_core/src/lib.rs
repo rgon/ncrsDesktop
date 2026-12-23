@@ -5162,7 +5162,7 @@ impl NextCloudFs {
 
         let max_req = if options.max_concurrent_requests == 0 { 10 } else { options.max_concurrent_requests };
         log::info!("HTTP throttle: max {} concurrent requests", max_req);
-        let is_offline = Arc::new(AtomicBool::new(options.offline));
+        let mut unreachable = false;
 
         let backend: Arc<dyn crate::backend::CloudBackend> = if options.offline {
             Arc::new(crate::nextcloud::NextcloudBackend::new_offline(
@@ -5172,13 +5172,18 @@ impl NextCloudFs {
                 clients.clone(),
             ))
         } else {
-            Arc::new(crate::nextcloud::NextcloudBackend::new(
+            let backend = crate::nextcloud::NextcloudBackend::new(
                 base_url.clone(),
                 options.url.clone(),
                 creds.clone(),
                 clients.clone(),
-            )?)
+            )?;
+            unreachable = backend.unreachable_at_start().is_some();
+            Arc::new(backend)
         };
+        // An unreachable server has no recorded transition: a standing outage, so
+        // nothing waits out a blip grace for it (see `OfflineStatus::settled`).
+        let is_offline = Arc::new(AtomicBool::new(options.offline || unreachable));
 
         let uploads = UploadOrder::default();
         let conn = Arc::new(ConnInfo {
@@ -10836,6 +10841,14 @@ fn validate_subtree(conn: &Arc<ConnInfo>, cache: &Arc<Mutex<FsCache>>, path: Pat
     }
 }
 
+/// Holds a one-shot boot task until the server answers (or shutdown): on a mount
+/// that came up offline it would otherwise fail once and never run.
+fn wait_until_online(conn: &ConnInfo) {
+    while conn.is_offline.load(Ordering::Relaxed) && !conn.shutdown.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn boot_validate_root(conn: &Arc<ConnInfo>, cache: &Arc<Mutex<FsCache>>) {
     validate_subtree(conn, cache, PathBuf::from("/"), 1);
 }
@@ -10941,7 +10954,8 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
     // never lag behind the daemon's. Both must be installed together — `settled`
     // reads the timestamp to tell a blip from an outage.
     let offline_status = offline.unwrap_or_default();
-    offline_status.is_offline.store(options.offline, Ordering::Relaxed);
+    let started_offline = filesystem.conn.is_offline.load(Ordering::Relaxed);
+    offline_status.is_offline.store(started_offline, Ordering::Relaxed);
     *offline_status.since.safe_lock() = None;
     {
         let conn = Arc::get_mut(&mut filesystem.conn).expect("conn not yet shared");
@@ -10980,7 +10994,8 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
     if !options.offline {
         // Replay any journal entries from a previous session
         let replay_journal_ref = filesystem.journal();
-        if !replay_journal_ref.safe_lock().is_empty() {
+        // Offline, the connectivity monitor replays once the server answers.
+        if !started_offline && !replay_journal_ref.safe_lock().is_empty() {
             let j = replay_journal_ref.clone();
             let b = backend.clone();
             let c = filesystem.cache_ref();
@@ -11022,6 +11037,7 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
             let wipe_url = options.url.clone();
             let wipe_mount = options.mount_point.clone();
             start_service("connectivity", move || {
+                let mut auth_reported = false;
                 loop {
                     if shutdown_monitor.load(Ordering::Relaxed) {
                         log::info!("CONNECTIVITY monitor: shutdown, exiting");
@@ -11107,6 +11123,11 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
                                 }
                                 Ok(false) => {
                                     log::info!("CONNECTIVITY: auth rejected but no wipe pending — token may be revoked");
+                                    // A mount that came up with the server down learns this here, not at start.
+                                    if !std::mem::replace(&mut auth_reported, true) {
+                                        push_error(&elog_for_monitor, PathBuf::from("/"), SyncErrorKind::PermissionDenied,
+                                            format!("the server rejected the credentials (HTTP {}); log in again", code));
+                                    }
                                     mark_offline(&offline, &offline_since_monitor);
                                 }
                                 Err(e) => {
@@ -11239,6 +11260,7 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
         let boot_cache = filesystem.cache_ref();
         let boot_shutdown = filesystem.shutdown_flag();
         start_service("boot-validate", move || {
+            wait_until_online(&boot_conn);
             if !boot_shutdown.load(Ordering::Relaxed) {
                 boot_validate_root(&boot_conn, &boot_cache);
             }
@@ -11257,6 +11279,7 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
             let boot_transfers = filesystem.transfer_map();
             let file_shutdown = filesystem.shutdown_flag();
             start_service("boot-files", move || {
+                wait_until_online(&boot_conn);
                 let total = saved_etags.len();
                 let conn_throttle_width = boot_conn.throttle.max.min(bg::BOOT_SCOPE_WIDTH);
                 log::info!("FILE_CACHE boot validation: checking {} files in parallel", total);
@@ -11313,6 +11336,7 @@ pub fn mount_ncfs(options: MountOptions, error_log: Option<ErrorLog>, transfer_m
         }).collect();
         log::info!("AUTO_KEEP: {} configured paths", paths.len());
         start_service("auto-keep", move || {
+            wait_until_online(&keep_conn);
             for p in paths {
                 if keep_shutdown.load(Ordering::Relaxed) { break; }
                 log::info!("AUTO_KEEP: keeping {}", p.display());
