@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.98](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.97...ncrs-v0.1.98) (2026-12-23)
+
+
+### Bug Fixes
+
+* **preview:** a listed folder's thumbnails are no longer dropped by a full queue, a failing server, a partial listing, files added meanwhile or a file manager's item counts ([793bbf3](https://github.com/rgon/ncrsDesktop/commit/793bbf3011a74d1f6aff304b90a562099cf0a955))
+
 ## [0.1.97](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.96...ncrs-v0.1.97) (2026-12-23)
 
 
