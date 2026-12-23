@@ -3,7 +3,7 @@
     import { onMount } from "svelte";
 
     // The account these settings belong to; the parent re-creates this view on a switch.
-    let { account = "default" }: { account?: string } = $props();
+    let { account = "default", syncState = "idle" }: { account?: string; syncState?: string } = $props();
 
     interface ConfigSettings {
         mount_point: string;
@@ -186,6 +186,7 @@
             await invoke("remount", { account });
         } catch (e: unknown) {
             errorMsg = String(e);
+            status = "error";
         } finally {
             remounting = false;
         }
@@ -545,6 +546,8 @@
         <div class="sv-footer">
             {#if status === "error" && errorMsg}
                 <p class="sv-error">{errorMsg}</p>
+            {:else if syncState.startsWith("error:")}
+                <p class="sv-error">{syncState.slice(6)}</p>
             {:else if status === "saved"}
                 <p class="sv-ok">Saved. Remount to apply changes.</p>
             {/if}

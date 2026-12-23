@@ -13,11 +13,13 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::time::{sleep, Duration};
 
 use ncrs_core::account::{self, AccountId};
+use ncrs_core::start_report;
 use ncrs_core::{mutation_journal::{JournalEntry, ConflictRecord}, notifications::NcNotification, search::{SearchProvider, SearchResultGroup}, ipc::StorageStats, MountOptions, SyncError, SyncState, TransferProgress};
 
 mod accounts;
 mod daemon;
 mod plugins;
+mod start;
 mod tray;
 
 use accounts::{account_view, AccountState, AccountView, Registry};
@@ -51,6 +53,86 @@ fn emit_state(app: &AppHandle, acct: &AccountState, word: impl Into<String>) {
 fn set_state(app: &AppHandle, acct: &AccountState, state: SyncState) {
     *acct.sync_state.lock().unwrap() = state.clone();
     emit_state(app, acct, state.to_string());
+}
+
+/// Puts a failed start on screen with its reason, and notifies it when the user
+/// asked for the start (from the tray there may be no window to see it in).
+fn report_start_failure(app: &AppHandle, acct: &AccountState, reason: String, by_user: bool) {
+    log::error!("{}: {}", acct.id, reason);
+    acct.start_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    // A rejected login keeps its own message: it is what offers Log in.
+    if acct.auth_error.lock().unwrap().is_none() {
+        set_state(app, acct, SyncState::Error(reason.clone()));
+    }
+    if by_user {
+        let many = app.state::<Arc<Registry>>().all().len() > 1;
+        let title = if many { format!("ncRS: could not mount ({})", acct.display_name()) } else { "ncRS: could not mount".to_string() };
+        app.notification().builder().title(title).body(reason).show().ok();
+    }
+}
+
+/// How long a unit's start is watched, and how long its daemon must keep answering
+/// to count as started (the mount itself follows the IPC socket).
+const START_WATCH: Duration = Duration::from_secs(600);
+const START_SETTLED: Duration = Duration::from_secs(5);
+
+/// Watches the unit just started until its daemon answers or fails. systemd may
+/// still retry afterwards; the attach loop picks the daemon up if it then succeeds.
+async fn watch_unit_start(app: AppHandle, acct: Acct, generation: u64, by_user: bool) {
+    let since = std::time::Instant::now();
+    let mut up_since: Option<std::time::Instant> = None;
+    while since.elapsed() < START_WATCH && acct.is_current(generation) {
+        let (unit, sock, id) = (acct.unit(), acct.socket(), acct.id.clone());
+        let (up, failure) = tokio::task::spawn_blocking(move || {
+            let up = ipc_request(&sock, &["STATE"]).is_some();
+            let show = daemon::systemctl_user(&["show", &unit, start::UNIT_PROPERTIES], Duration::from_secs(5));
+            let failure = show.and_then(|(_, out)| start::unit_failure(&unit, &out, start_report::read(&id)));
+            (up, failure)
+        })
+        .await
+        .unwrap_or((false, None));
+        if let Some(reason) = failure {
+            if acct.is_current(generation) {
+                acct.attached.store(false, std::sync::atomic::Ordering::Relaxed);
+                let by_user = by_user || acct.user_start.swap(false, std::sync::atomic::Ordering::SeqCst);
+                report_start_failure(&app, &acct, reason, by_user);
+            }
+            return;
+        }
+        if !up {
+            up_since = None;
+        } else if up_since.get_or_insert_with(std::time::Instant::now).elapsed() >= START_SETTLED {
+            return;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Waits for a daemon this GUI spawned to end, and reports it unless it was meant to.
+async fn watch_child(
+    app: AppHandle,
+    acct: Acct,
+    generation: u64,
+    by_user: bool,
+    exit: tokio::sync::oneshot::Receiver<std::process::ExitStatus>,
+) {
+    let Ok(status) = exit.await else { return };
+    let Some(reason) = start::child_failure(status, start_report::read(&acct.id)) else { return };
+    if acct.is_current(generation) {
+        let by_user = by_user || acct.user_start.swap(false, std::sync::atomic::Ordering::SeqCst);
+        report_start_failure(&app, &acct, reason, by_user);
+    }
+}
+
+/// After the daemon is gone: Unmounted, unless a failed start's reason is showing.
+fn detach(app: &AppHandle, acct: &AccountState) {
+    log::warn!("ncrs daemon of {} stopped responding — detaching", acct.id);
+    acct.attached.store(false, std::sync::atomic::Ordering::Relaxed);
+    let showing_failure = acct.start_failed.load(std::sync::atomic::Ordering::SeqCst)
+        && matches!(acct.current_state(), SyncState::Error(_));
+    if !showing_failure {
+        set_state(app, acct, SyncState::Unmounted);
+    }
 }
 
 /// Re-announces the account list (added, removed, or its details changed).
@@ -128,9 +210,14 @@ async fn restart_account_impl(app: AppHandle, acct: Acct) -> Result<(), String> 
     if supervised {
         log::info!("restart {}: stopping {}", acct.id, unit);
         let u = unit.clone();
-        tokio::task::spawn_blocking(move || daemon::stop_service(&u))
+        let stopped = tokio::task::spawn_blocking(move || daemon::stop_service(&u))
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(msg) = stopped {
+            report_start_failure(&app, &acct, msg.clone(), true);
+            return Err(msg);
+        }
         acct.attached.store(false, std::sync::atomic::Ordering::Relaxed);
     } else {
         // If a FUSE mount is active, unmount it before restarting so a changed
@@ -160,7 +247,7 @@ async fn restart_account_impl(app: AppHandle, acct: Acct) -> Result<(), String> 
                         "{} is still in use by another program — close whatever has a file open there and try again",
                         mp
                     );
-                    set_state(&app, &acct, SyncState::Error(msg.clone()));
+                    report_start_failure(&app, &acct, msg.clone(), true);
                     return Err(msg);
                 }
                 // Wait for the FUSE thread to register the unmount (up to 5 s).
@@ -182,7 +269,9 @@ async fn restart_account_impl(app: AppHandle, acct: Acct) -> Result<(), String> 
 }
 
 /// Shows the account as starting and (re)attaches to its daemon, starting one if none runs.
+/// Only for user actions: a failure is notified.
 fn begin_start(app: &AppHandle, acct: &Acct) {
+    acct.user_start.store(true, std::sync::atomic::Ordering::SeqCst);
     *acct.sync_state.lock().unwrap() = SyncState::Idle;
     acct.paused.store(false, std::sync::atomic::Ordering::Relaxed);
     emit_state(app, acct, "idle");
@@ -215,6 +304,7 @@ async fn stop_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> 
     let acct = reg.resolve(account.as_deref())?;
     stop_daemon(&acct).await?;
     acct.next_generation(); // ends this account's attach loops
+    acct.start_failed.store(false, std::sync::atomic::Ordering::SeqCst);
     set_state(&app, &acct, SyncState::Unmounted);
     Ok(())
 }
@@ -1159,6 +1249,7 @@ async fn begin_login(
                     .ok();
 
                     // Start the mount/daemon now that credentials are saved.
+                    acct.user_start.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = spawn(start_ncfs_daemon(app.clone(), acct));
                     return;
                 }
@@ -1333,7 +1424,7 @@ fn build_tray_menu(app: &AppHandle, accounts: &[tray::TrayAccount]) -> Result<Tr
 fn tray_accounts(reg: &Registry) -> Vec<tray::TrayAccount> {
     reg.all()
         .iter()
-        .map(|a| tray::TrayAccount { id: a.id.clone(), name: a.display_name(), state: a.current_state() })
+        .map(|a| tray::TrayAccount { id: a.id.clone(), name: a.display_name(), state: a.current_state(), start_failed: a.start_failed.load(std::sync::atomic::Ordering::SeqCst) })
         .collect()
 }
 
@@ -1755,6 +1846,8 @@ async fn start_ncfs_daemon(app: AppHandle, state: Acct) -> Result<(), ()> {
     }
     let _starting = StartingGuard(&state.starting);
     let generation = state.next_generation();
+    let by_user = state.user_start.swap(false, std::sync::atomic::Ordering::SeqCst);
+    state.start_failed.store(false, std::sync::atomic::Ordering::SeqCst);
     sleep(Duration::from_millis(500)).await;
     let sock = state.socket();
 
@@ -1764,7 +1857,9 @@ async fn start_ncfs_daemon(app: AppHandle, state: Acct) -> Result<(), ()> {
             eprintln!("ncrs config error ({}): {}", state.id, e);
             // A fresh install has no config yet and signs in from the UI: say nothing for
             // a missing file, only for one that exists but cannot be used.
-            if account::config_path_for(&state.id).exists() {
+            if by_user {
+                report_start_failure(&app, &state, format!("configuration: {}", e), true);
+            } else if account::config_path_for(&state.id).exists() {
                 app.notification()
                     .builder()
                     .title("ncRS: configuration missing")
@@ -1831,8 +1926,7 @@ async fn start_ncfs_daemon(app: AppHandle, state: Acct) -> Result<(), ()> {
     } {
         // The daemon would refuse this folder and exit with the reason only in
         // its own log — say it here instead.
-        log::error!("{}: {}", state.id, msg);
-        set_state(&app, &state, SyncState::Error(msg));
+        report_start_failure(&app, &state, msg, by_user);
         let _ = shutdown_tx.send(true);
         return Ok(());
     } else {
@@ -1845,25 +1939,30 @@ async fn start_ncfs_daemon(app: AppHandle, state: Acct) -> Result<(), ()> {
         let ncrs_bin = ncrs_binary_path();
         log::info!("no ncrs daemon found for {} — spawning {}", state.id, ncrs_bin.display());
         let spawn_id = state.id.clone();
-        match tokio::task::spawn_blocking(move || spawn_ncrs_daemon(&ncrs_bin, &spawn_id))
+        match tokio::task::spawn_blocking(move || spawn_ncrs_daemon(&ncrs_bin, &spawn_id, by_user))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
         {
             // systemd owns it now: quitting the GUI must leave it (and its mount) running.
-            Ok(DaemonStart::Service) => state.attached.store(true, std::sync::atomic::Ordering::Relaxed),
+            Ok(DaemonStart::Service) => {
+                state.attached.store(true, std::sync::atomic::Ordering::Relaxed);
+                spawn(watch_unit_start(app.clone(), state.clone(), generation, by_user));
+            }
             Ok(DaemonStart::Child(mut child)) => {
-                // Purely bookkeeping so the child never lingers as a zombie;
-                // attached_subscribe_loop below is what detects the daemon
-                // going away and drives sync_state.
+                // Reaped on its own thread so it never lingers as a zombie;
+                // watch_child says why when it ends without being asked to.
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
                 thread::spawn(move || match child.wait() {
-                    Ok(status) => log::info!("ncrs daemon exited: {}", status),
+                    Ok(status) => {
+                        log::info!("ncrs daemon exited: {}", status);
+                        let _ = exit_tx.send(status);
+                    }
                     Err(e) => log::warn!("ncrs daemon wait() failed: {}", e),
                 });
+                spawn(watch_child(app.clone(), state.clone(), generation, by_user, exit_rx));
             }
             Err(e) => {
-                let msg = format!("failed to start ncrs: {}", e);
-                log::error!("{}: {}", state.id, msg);
-                set_state(&app, &state, SyncState::Error(msg));
+                report_start_failure(&app, &state, format!("failed to start ncrs: {}", e), by_user);
                 let _ = shutdown_tx.send(true);
                 return Ok(());
             }
@@ -2022,6 +2121,7 @@ fn run_subscription(app: AppHandle, state: Acct, generation: u64) -> SubscribeOu
         return SubscribeOutcome::Unsupported;
     }
     log::info!("attached to {}'s daemon via push subscription", state.id);
+    state.start_failed.store(false, std::sync::atomic::Ordering::SeqCst);
 
     // Baseline so only newly-appeared errors raise a desktop notification, and
     // each field's last raw JSON so an unchanged field is neither re-parsed nor
@@ -2239,9 +2339,7 @@ async fn attached_subscribe_loop(
                     return;
                 }
                 if failures >= 3 && !keep_waiting_for_service(&state, since).await {
-                    log::warn!("ncrs daemon of {} stopped responding — detaching", state.id);
-                    state.attached.store(false, std::sync::atomic::Ordering::Relaxed);
-                    set_state(&app, &state, SyncState::Unmounted);
+                    detach(&app, &state);
                     let _ = shutdown_tx.send(true);
                     return;
                 }
@@ -2281,9 +2379,7 @@ async fn attached_poll_loop(
             // it. Show Unmounted; the Remount menu re-probes and either
             // re-attaches (service restarted) or mounts embedded (mount point now free).
             if failures >= 3 && !keep_waiting_for_service(&state, since).await {
-                log::warn!("ncrs daemon of {} stopped responding — detaching", state.id);
-                state.attached.store(false, std::sync::atomic::Ordering::Relaxed);
-                set_state(&app, &state, SyncState::Unmounted);
+                detach(&app, &state);
                 let _ = shutdown_tx.send(true);
                 return;
             }
@@ -2291,6 +2387,7 @@ async fn attached_poll_loop(
         };
         failures = 0;
         failing_since = None;
+        state.start_failed.store(false, std::sync::atomic::Ordering::SeqCst);
 
         let word = replies.first().map(String::as_str).unwrap_or("");
         if let Some(new_state) = apply_state_word(&state, word) {

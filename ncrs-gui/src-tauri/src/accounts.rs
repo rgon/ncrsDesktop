@@ -51,6 +51,12 @@ pub struct AccountState {
     /// True while `start_ncfs_daemon` runs for this account, so two triggers (the
     /// tray, a button) do not start two daemons.
     pub starting: AtomicBool,
+    /// Set by a user action that starts the daemon, until the start takes it: a
+    /// failure is then notified, and an old systemd start limit is reset.
+    pub user_start: AtomicBool,
+    /// The last start failed: the error stays on screen instead of turning into
+    /// Unmounted, and the tray keeps offering Remount.
+    pub start_failed: AtomicBool,
 }
 
 impl AccountState {
@@ -79,6 +85,8 @@ impl AccountState {
             generation: AtomicU64::new(0),
             removed: AtomicBool::new(false),
             starting: AtomicBool::new(false),
+            user_start: AtomicBool::new(false),
+            start_failed: AtomicBool::new(false),
         }
     }
 

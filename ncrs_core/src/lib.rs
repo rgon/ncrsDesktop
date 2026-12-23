@@ -31,6 +31,7 @@ pub mod preview;
 pub mod propfind;
 pub mod remote_wipe;
 pub mod search;
+pub mod start_report;
 mod passthrough_broker;
 mod seccomp_harden;
 pub mod webdav_ops;

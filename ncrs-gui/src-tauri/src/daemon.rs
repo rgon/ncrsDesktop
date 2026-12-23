@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use ncrs_core::account::{self, AccountId};
+use ncrs_core::start_report;
 
 use crate::accounts::{daemon_args, scope_unit_name};
 
@@ -133,6 +134,9 @@ pub fn stop_service(unit: &str) -> Result<bool, String> {
 ///
 /// The unit runs the packaged /usr/bin/ncrs, so it is only used when that is
 /// the binary this GUI would run (a dev build next to the GUI spawns its own).
+/// `user_initiated` (a click, never an automatic start) forgets the unit's earlier
+/// failures first, so an old start limit does not refuse what the user just asked for.
+///
 /// Without a usable `systemctl --user` (no user manager, unit not installed)
 /// it falls back to a systemd-managed transient scope, then a bare child:
 /// both work, but a crash there ends the mount (ENOTCONN), as before.
@@ -144,9 +148,15 @@ pub fn stop_service(unit: &str) -> Result<bool, String> {
 /// which is detectable, unlike a spawn() failure — the D-Bus round-trip
 /// happens after the fork, so `Command::spawn()` alone cannot tell the two
 /// cases apart.
-pub fn spawn_ncrs_daemon(ncrs_bin: &Path, id: &AccountId) -> std::io::Result<DaemonStart> {
+pub fn spawn_ncrs_daemon(ncrs_bin: &Path, id: &AccountId, user_initiated: bool) -> std::io::Result<DaemonStart> {
     let unit = account::unit_name(id);
+    // Whatever is read after this belongs to this start.
+    start_report::clear(id);
     if ncrs_bin == Path::new(NCRS_UNIT_EXEC) {
+        if user_initiated {
+            // Fails harmlessly for a unit systemd has nothing against.
+            systemctl_user(&["reset-failed", &unit], Duration::from_secs(5));
+        }
         match systemctl_user(&["start", &unit], Duration::from_secs(20)) {
             Some((true, _)) => {
                 log::info!("started {} — systemd supervises the daemon (restart survival on)", unit);

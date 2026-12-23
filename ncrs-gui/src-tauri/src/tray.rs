@@ -43,6 +43,8 @@ pub struct TrayAccount {
     pub id: AccountId,
     pub name: String,
     pub state: SyncState,
+    /// The error is a start that failed: offer Remount again.
+    pub start_failed: bool,
 }
 
 /// One actionable menu entry, before it becomes a Tauri item.
@@ -85,7 +87,7 @@ pub fn parse_menu_id(raw: &str) -> Option<(TrayAction, AccountId)> {
     Some((action, id))
 }
 
-/// The per-account entries: Remount for an unmounted account, a note for a wiped one,
+/// The per-account entries: Remount for an unmounted or failed-to-start account, a note for a wiped one,
 /// otherwise Pause/Resume. With several accounts each label names its account.
 pub fn account_entries(accounts: &[TrayAccount]) -> Vec<MenuEntry> {
     let many = accounts.len() > 1;
@@ -93,6 +95,7 @@ pub fn account_entries(accounts: &[TrayAccount]) -> Vec<MenuEntry> {
     accounts
         .iter()
         .map(|a| match &a.state {
+            SyncState::Error(_) if a.start_failed => MenuEntry { id: menu_id(TrayAction::Remount, &a.id), label: label("Remount", a), enabled: true },
             SyncState::Unmounted => MenuEntry { id: menu_id(TrayAction::Remount, &a.id), label: label("Remount", a), enabled: true },
             SyncState::Wiped => MenuEntry {
                 id: format!("wiped:{}", a.id),
@@ -120,7 +123,7 @@ mod tests {
     use super::*;
 
     fn acct(id: &str, state: SyncState) -> TrayAccount {
-        TrayAccount { id: AccountId::parse(id).unwrap(), name: format!("{}@x", id), state }
+        TrayAccount { id: AccountId::parse(id).unwrap(), name: format!("{}@x", id), state, start_failed: false }
     }
 
     #[test]
@@ -176,6 +179,15 @@ mod tests {
         let wiped = &account_entries(&[acct("default", SyncState::Wiped)])[0];
         assert!(!wiped.enabled);
         assert_eq!(wiped.label, "Device wiped — reconfigure to reconnect");
+    }
+
+    #[test]
+    fn a_failed_start_keeps_offering_remount() {
+        let mut a = acct("default", SyncState::Error("server unreachable".into()));
+        assert_eq!(account_entries(std::slice::from_ref(&a))[0].label, "Sync Error");
+        a.start_failed = true;
+        let e = &account_entries(std::slice::from_ref(&a))[0];
+        assert_eq!((e.id.as_str(), e.label.as_str()), ("remount:default", "Remount"));
     }
 
     #[test]

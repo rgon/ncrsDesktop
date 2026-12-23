@@ -285,7 +285,8 @@
     }
 
     async function handleRemount() {
-        await invoke("remount", { account: selected });
+        // A failure shows as the account's error state (and a notification).
+        await invoke("remount", { account: selected }).catch((e) => console.warn("remount:", e));
     }
 
     async function handleLogout() {
@@ -573,7 +574,7 @@
 
             {:else if activeView === "settings"}
                 {#key selected}
-                    <SettingsView account={selected} />
+                    <SettingsView account={selected} {syncState} />
                 {/key}
 
             {:else if activeView === "search"}

@@ -123,8 +123,7 @@ fn main() {
         let yaml = match std::fs::read_to_string(path) {
             Ok(y) => y,
             Err(e) => {
-                eprintln!("ncrs: cannot read {}: {}", path.display(), e);
-                std::process::exit(1);
+                fail(&format!("cannot read {}: {}", path.display(), e));
             }
         };
         match ncrs_core::configuration_parser(&yaml) {
@@ -133,16 +132,14 @@ fn main() {
                 o
             }
             Err(e) => {
-                eprintln!("ncrs: {}", e);
-                std::process::exit(1);
+                fail(&e.to_string());
             }
         }
     } else {
         match ncrs_core::config::load_config() {
             Ok(o) => o,
             Err(e) => {
-                eprintln!("ncrs: {}", e);
-                std::process::exit(1);
+                fail(&e.to_string());
             }
         }
     };
@@ -157,8 +154,7 @@ fn main() {
         let username = opts.username.as_deref().unwrap_or("");
         let url = ncrs_core::login_flow::normalize_webdav_url(&url, username);
         if let Err(e) = ncrs_core::login_flow::validate_server_scheme(&url, opts.allow_insecure_http) {
-            eprintln!("ncrs: {}", e);
-            std::process::exit(1);
+            fail(&e.to_string());
         }
         opts.url = url;
     }
@@ -186,7 +182,13 @@ fn main() {
             eprintln!("ncrs: the server wiped this device; its cache and credentials are removed");
             return;
         }
-        eprintln!("ncrs: {}", e);
-        std::process::exit(1);
+        fail(&e.to_string());
     }
+}
+
+/// Ends a daemon that could not run, leaving the reason where the GUI reads it.
+fn fail(reason: &str) -> ! {
+    eprintln!("ncrs: {}", reason);
+    ncrs_core::start_report::record(&ncrs_core::account::current(), reason);
+    std::process::exit(1);
 }
