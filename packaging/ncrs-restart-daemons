@@ -1,0 +1,158 @@
+#!/bin/sh
+# Moves running ncrs daemons onto the installed /usr/bin/ncrs after a package
+# install or upgrade (docs/restart-survival.md, "Package upgrades").
+#
+#   ncrs-restart-daemons           restart every daemon still running a replaced binary
+#   ncrs-restart-daemons removed   on package removal: say what is still running
+#
+# The maintainer scripts run it as root, for every user. ncrs-gui runs it as its
+# user, which only reaches that user's daemons.
+#
+# Each stale daemon is asked, over its own socket and as its own user, to
+# re-execute in place (`ncrs-ctl restart`, IPC RESTART_HANDOFF): same PID, so
+# its unit or scope does not notice, and the mount and open files stay. A unit
+# that cannot do that gets `systemctl --user try-restart`, which never starts a
+# stopped one. Nothing else is stopped or killed. Always exits 0: a package
+# transaction must not fail because of a daemon.
+#
+# NCRS_PROC, NCRS_BIN, NCRS_CTL, NCRS_RUNTIME_ROOT and NCRS_RESTART_WAIT exist
+# for the tests (packaging/tests).
+
+PROC=${NCRS_PROC:-/proc}
+BIN=${NCRS_BIN:-/usr/bin/ncrs}
+CTL=${NCRS_CTL:-/usr/bin/ncrs-ctl}
+RUNTIME_ROOT=${NCRS_RUNTIME_ROOT:-/run/user}
+# Seconds to wait for a daemon to come back as the new binary (it first drains
+# running requests for up to 3 s).
+WAIT=${NCRS_RESTART_WAIT:-15}
+ME=$(id -u)
+
+say() { echo "ncrs: $*" >&2; }
+
+# PIDs of the packaged daemon, replaced or not. Processes with another root
+# (containers, chroots) are not ours.
+daemons() {
+    for dir in "$PROC"/[0-9]*; do
+        exe=$(readlink "$dir/exe" 2>/dev/null) || continue
+        exe=${exe% (deleted)}
+        [ "${exe%.dpkg-tmp}" = "$BIN" ] || continue
+        [ "$dir/root" -ef / ] || continue
+        echo "${dir##*/}"
+    done
+}
+
+is_current() { [ "$PROC/$1/exe" -ef "$BIN" ]; }
+
+env_of() { tr '\0' '\n' 2>/dev/null < "$PROC/$1/environ" | sed -n "s/^$2=//p" | head -n 1; }
+
+# The account a daemon serves; empty for the primary.
+account_of() {
+    id=$(tr '\0' '\n' 2>/dev/null < "$PROC/$1/cmdline" |
+        sed -n -e '/^--account$/{n;p;q;}' -e '/^--account=/{s///;p;q;}')
+    [ -n "$id" ] || id=$(env_of "$1" NCRS_ACCOUNT)
+    case "$id" in
+        *[!a-z0-9_-]*) id="" ;;
+    esac
+    echo "$id"
+}
+
+# as_user UID GID COMMAND...
+as_user() {
+    uid=$1
+    gid=$2
+    shift 2
+    if [ "$uid" = "$ME" ]; then
+        "$@"
+    elif [ "$ME" = 0 ] && command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"
+    else
+        return 1
+    fi
+}
+
+# user_systemctl UID GID ARGS...
+user_systemctl() {
+    s_uid=$1
+    s_gid=$2
+    shift 2
+    command -v systemctl >/dev/null 2>&1 || return 1
+    [ -S "$RUNTIME_ROOT/$s_uid/bus" ] || [ -n "${NCRS_PROC:-}" ] || return 1
+    as_user "$s_uid" "$s_gid" env "XDG_RUNTIME_DIR=$RUNTIME_ROOT/$s_uid" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNTIME_ROOT/$s_uid/bus" \
+        timeout 30 systemctl --user "$@" </dev/null
+}
+
+# The unit files may have changed: have every running user manager read them.
+reload_user_managers() {
+    for dir in "$RUNTIME_ROOT"/[0-9]*; do
+        [ -d "$dir/systemd" ] || continue
+        uid=${dir##*/}
+        gid=$(id -g "$uid" 2>/dev/null) || gid=$uid
+        user_systemctl "$uid" "$gid" daemon-reload >/dev/null 2>&1 || true
+    done
+}
+
+wait_current() {
+    n=0
+    while [ "$n" -lt "$((WAIT * 5))" ]; do
+        is_current "$1" && return 0
+        [ -e "$PROC/$1/exe" ] || [ -L "$PROC/$1/exe" ] || return 1
+        sleep 0.2
+        n=$((n + 1))
+    done
+    return 1
+}
+
+# Asks the daemon to re-execute, with the environment that locates its socket
+# and config.
+handoff() {
+    pid=$1
+    uid=$2
+    gid=$3
+    account=$(account_of "$pid")
+    set --
+    for name in HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME TMPDIR; do
+        value=$(env_of "$pid" "$name")
+        [ -z "$value" ] || set -- "$@" "$name=$value"
+    done
+    set -- "$@" timeout 15 "$CTL"
+    [ -z "$account" ] || set -- "$@" --account "$account"
+    as_user "$uid" "$gid" env -i PATH=/usr/bin:/bin "$@" restart </dev/null
+}
+
+restart_one() {
+    pid=$1
+    is_current "$pid" && return 0
+    uid=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$PROC/$pid/status" 2>/dev/null)
+    gid=$(sed -n 's/^Gid:[[:space:]]*\([0-9]*\).*/\1/p' "$PROC/$pid/status" 2>/dev/null)
+    [ -n "$uid" ] && [ -n "$gid" ] || return 0
+    [ "$ME" = 0 ] || [ "$uid" = "$ME" ] || return 0
+
+    if handoff "$pid" "$uid" "$gid" && wait_current "$pid"; then
+        say "restarted the running service (PID $pid, user $uid) onto the new version; its mount stayed"
+        return 0
+    fi
+    # A user unit only: its cgroup path ends in the unit's name.
+    unit=$(sed -n "s!^0::.*/user@$uid\.service/.*/\(ncrs\(@[^/]*\)\{0,1\}\.service\)\$!\1!p" "$PROC/$pid/cgroup" 2>/dev/null | head -n 1)
+    if [ -n "$unit" ] && user_systemctl "$uid" "$gid" try-restart "$unit"; then
+        say "restarted $unit of user $uid"
+        return 0
+    fi
+    say "could not restart the running service (PID $pid, user $uid): it keeps the old version until it is restarted (ncrs-ctl restart, or log out and in)"
+}
+
+case "${1:-}" in
+    removed)
+        running=$(daemons | wc -l)
+        [ "$running" -eq 0 ] ||
+            say "$running ncrs service(s) still running; their mounts stay until logout (or: systemctl --user stop ncrs.service)"
+        ;;
+    *)
+        [ -x "$BIN" ] || exit 0
+        reload_user_managers
+        for pid in $(daemons); do
+            restart_one "$pid"
+        done
+        ;;
+esac
+exit 0

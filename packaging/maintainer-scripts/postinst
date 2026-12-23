@@ -106,11 +106,6 @@ case "$1" in
                 systemctl --global disable ncrs.service || true
             fi
         fi
-        # Secondary accounts (ncrs@<id>.service, template shipped since the
-        # multi-account support) need nothing here: no release before it had
-        # instances to clean up, and an upgrade never stops a running daemon of
-        # either kind (restart survival: it keeps serving the mount until its
-        # next restart, which then runs the new binary).
         apply_caps
         # Register the nc:// URI handler and other desktop entries
         if command -v update-desktop-database >/dev/null 2>&1; then
@@ -123,6 +118,13 @@ case "$1" in
         # Refresh icon cache for the ncrs hicolor icons
         if command -v gtk-update-icon-cache >/dev/null 2>&1; then
             gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+        fi
+        # Running daemons (every user's units, GUI scopes and bare processes)
+        # hand over to the new binary with their mounts kept; after apply_caps,
+        # so the new image spawns a capable helper, and before the file manager
+        # reconnects. Starts nothing that was not running.
+        if [ -x /usr/libexec/ncrs/ncrs-restart-daemons ]; then
+            /usr/libexec/ncrs/ncrs-restart-daemons || true
         fi
         reload_nautilus
         # The Dolphin plugin ships inside this package (no separate loader

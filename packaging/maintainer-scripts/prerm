@@ -3,6 +3,11 @@ set -e
 
 case "$1" in
     remove)
+        # Running daemons are left alone (stopping one ends its mount under
+        # whatever has files open there); say that they are still running.
+        if [ -x /usr/libexec/ncrs/ncrs-restart-daemons ]; then
+            /usr/libexec/ncrs/ncrs-restart-daemons removed || true
+        fi
         # Only on removal: drop any global enable (default install no longer
         # sets one, but an admin may have opted in for headless use).
         if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running --quiet 2>/dev/null; then

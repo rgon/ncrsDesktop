@@ -68,6 +68,13 @@ and programs block; nothing fails.
   the FUSE pool keeps completing work. A hung daemon is killed and restarted by
   systemd, and the mount waits for the new one. One slow transfer does not stop
   the pings.
+- **A server that is down** is not a failure to start. The daemon mounts (or
+  takes the connection over) offline, serves the cache and journals writes, and
+  the connectivity monitor probes every 5 s until the server answers; boot
+  validation, journal replay and `keep_paths` run then. The same holds for an
+  unreachable server or a 5xx/502 at a first start. Rejected credentials
+  (401/403), any other 4xx, an invalid URL and an untrusted certificate still
+  fail the start.
 - **Bounds.** `StartLimitBurst=5` in `StartLimitIntervalSec=120` fails a daemon
   that keeps dying. A failed or stopped unit drops the fd store
   (`FileDescriptorStorePreserve=restart`), and the mount then fails ENOTCONN.
@@ -81,6 +88,25 @@ and programs block; nothing fails.
   `failed` with the last failure as its `Result` (`exit-code`), not
   `start-limit-hit`.
 
+## Package upgrades
+
+The `.deb` (postinst `configure`) and the `.rpm` (`%posttrans`) run
+`/usr/libexec/ncrs/ncrs-restart-daemons` as root. It finds every process whose
+executable is a replaced `/usr/bin/ncrs` — units, GUI scopes and bare
+processes of every user, with or without a login session — and asks each one,
+as its own user, for a planned restart (`ncrs-ctl restart`), so mounts and
+open files survive. A unit that cannot do that gets `systemctl --user
+try-restart`; anything else is reported and left running. It also reloads the
+unit files of running user managers, starts nothing, and never fails the
+package transaction.
+
+`ncrs-gui` runs the same script as its user when it starts, which catches a
+daemon the package could not reach, and, once it sees its own binary replaced,
+runs it again and asks to be reopened.
+
+Removing the package leaves running daemons and their mounts alone until
+logout, and says so.
+
 ## Not covered
 
 - **No systemd.** Without `NOTIFY_SOCKET` nothing else holds the descriptor:
@@ -90,9 +116,6 @@ and programs block; nothing fails.
   later.
 - **`systemctl --user stop ncrs.service`** (also logout) ends the mount: that
   is the deliberate stop.
-- **Package upgrades** do not restart the daemon by themselves. A postinst
-  hook that sends `RESTART_HANDOFF` (or `systemctl --user restart`) to running
-  user daemons is future work.
 - Kernels older than 6.9 lack `FUSE_NOTIFY_RESEND`: a request in flight at the
   moment of a crash then stays blocked until its program is interrupted.
 - **Downgrading while a large file streams.** Streamed staging files keep the

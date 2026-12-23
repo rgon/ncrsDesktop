@@ -7,7 +7,8 @@
 # the primary (ncrs.service) and a secondary account (the packaged template,
 # packaging/ncrs@.service, as ncrs@second.service) side by side, each against
 # its own backend: one account's restart, crash, freeze and stop leave the other's
-# mount and open files alone. The backends are two rclone WebDAV containers
+# mount and open files alone. Last, docker/e2e/systemd/test-upgrade.sh replaces
+# /usr/bin/ncrs under running daemons and runs the package's restart script. The backends are two rclone WebDAV containers
 # behind chunkdav.py (in the systemd container).
 #
 # Needs docker, /dev/fuse and a prebuilt bookworm binary packed as
@@ -42,6 +43,7 @@ trap teardown EXIT
 cp "$ROOT/docker/e2e/systemd/Dockerfile" "$ROOT/docker/e2e/systemd/test.sh" "$ROOT/docker/e2e/systemd/test-accounts.sh" \
    "$ROOT/docker/e2e/systemd/chunkdav.service" "$ROOT/docker/e2e/systemd/chunkdav2.service" \
    "$ROOT/docker/e2e/systemd/boot.sh" "$ROOT/docker/e2e/ncrs/chunkdav.py" \
+   "$ROOT/docker/e2e/systemd/test-upgrade.sh" "$ROOT/packaging/ncrs-restart-daemons" \
    "$ROOT/packaging/ncrs.service" "$ROOT/packaging/ncrs@.service" "$CTX/"
 cp "$DEB" "$CTX/ncrs.deb"
 echo "[e2e-systemd] building $IMG"
@@ -107,5 +109,9 @@ if [ "$rc2" -ne 0 ]; then
         asuser journalctl --user -u "$u" --no-pager -o short-precise | tail -60
     done
 fi
+# A package upgrade under running daemons, as root like the maintainer scripts.
+ex /e2e/test-upgrade.sh
+rc3=$?
 [ "$rc" -ne 0 ] && exit "$rc"
-exit "$rc2"
+[ "$rc2" -ne 0 ] && exit "$rc2"
+exit "$rc3"

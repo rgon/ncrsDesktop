@@ -21,6 +21,7 @@ mod daemon;
 mod plugins;
 mod start;
 mod tray;
+mod upgrade;
 
 use accounts::{account_view, AccountState, AccountView, Registry};
 use daemon::{ipc_request, ncrs_binary_path, spawn_ncrs_daemon, try_clean_unmount, DaemonStart};
@@ -1761,6 +1762,7 @@ pub fn run() {
 
             registry_setup.tray_id.lock().unwrap().replace(tray.id().clone());
             spawn_account_watcher(app.handle().clone(), registry_setup.clone());
+            upgrade::watch(app.handle().clone());
 
             Ok(())
         })

@@ -8,7 +8,7 @@
 # The build context is a directory scripts/e2e-systemd.sh stages with just:
 # Dockerfile, ncrs.deb (the prebuilt daemon, see the verify skill),
 # ncrs.service and ncrs@.service (packaging/, unchanged), chunkdav.py, test.sh,
-# test-accounts.sh, chunkdav.service, chunkdav2.service, boot.sh.
+# test-accounts.sh, test-upgrade.sh, ncrs-restart-daemons, chunkdav.service, chunkdav2.service, boot.sh.
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -25,9 +25,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # The daemon, where the unit's ExecStart expects it.
 COPY ncrs.deb /tmp/ncrs.deb
-RUN dpkg-deb --extract /tmp/ncrs.deb /tmp/deb && install -m 0755 /tmp/deb/usr/bin/ncrs /usr/bin/ncrs \
+RUN dpkg-deb --extract /tmp/ncrs.deb /tmp/deb && install -m 0755 /tmp/deb/usr/bin/ncrs /tmp/deb/usr/bin/ncrs-ctl /usr/bin/ \
     && rm -rf /tmp/deb /tmp/ncrs.deb
 COPY ncrs.service ncrs@.service /usr/lib/systemd/user/
+# For test-upgrade.sh: the package's restart script, and ncrs-ctl which it runs.
+COPY ncrs-restart-daemons /usr/libexec/ncrs/ncrs-restart-daemons
 
 # The WebDAV front (chunked uploads + a slow marker) runs as a system service
 # next to it; it forwards to the rclone container on the network as "webdav".
@@ -37,8 +39,9 @@ COPY chunkdav.service /etc/systemd/system/chunkdav.service
 # of the two-instance test: chunkdav2 on :8091 in front of the "webdav2" container.
 COPY chunkdav2.service /etc/systemd/system/chunkdav2.service
 RUN systemctl enable chunkdav.service chunkdav2.service
-COPY test.sh test-accounts.sh boot.sh /e2e/
-RUN chmod +x /e2e/chunkdav.py /e2e/test.sh /e2e/test-accounts.sh /e2e/boot.sh \
+COPY test.sh test-accounts.sh test-upgrade.sh boot.sh /e2e/
+RUN chmod +x /e2e/chunkdav.py /e2e/test.sh /e2e/test-accounts.sh /e2e/test-upgrade.sh /e2e/boot.sh \
+        /usr/libexec/ncrs/ncrs-restart-daemons \
     && touch /var/log/chunkdav.log /var/log/chunkdav2.log && chmod 0644 /var/log/chunkdav.log /var/log/chunkdav2.log \
     && mkdir -p /var/log/journal
 

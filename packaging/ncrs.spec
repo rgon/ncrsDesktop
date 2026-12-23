@@ -169,6 +169,7 @@ packaging/install-tree.sh $install_args
 # packaging/install-tree.sh (shared with the .deb) stages it at /usr/libexec.
 %dir %{_prefix}/libexec/ncrs
 %caps(cap_sys_admin=ep) %{_prefix}/libexec/ncrs/ncrs-passthrough
+%{_prefix}/libexec/ncrs/ncrs-restart-daemons
 %{_bindir}/ncrs-search-provider
 %{_bindir}/cr3-thumbnailer
 %{_userunitdir}/ncrs.service
@@ -286,6 +287,11 @@ reload_dolphin
 # Only on final removal: drop any global enable (a default install no longer
 # sets one, but an admin may have opted in for headless use).
 if [ "$1" -eq 0 ]; then
+    # Running daemons are left alone (stopping one ends its mount under
+    # whatever has files open there); say that they are still running.
+    if [ -x %{_prefix}/libexec/ncrs/ncrs-restart-daemons ]; then
+        %{_prefix}/libexec/ncrs/ncrs-restart-daemons removed || true
+    fi
     if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running --quiet 2>/dev/null; then
         systemctl --global disable ncrs.service || true
         # Secondary accounts: no scriptlet enables an ncrs@<id>.service
@@ -307,6 +313,13 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 %posttrans
+# Running daemons (every user's units, GUI scopes and bare processes) hand over
+# to the new binary with their mounts kept. At the end of the transaction, so
+# their libraries are upgraded too. Starts nothing that was not running.
+if [ -x %{_prefix}/libexec/ncrs/ncrs-restart-daemons ]; then
+    %{_prefix}/libexec/ncrs/ncrs-restart-daemons || true
+fi
+
 # Reload Nautilus at the end of the transaction that installs/upgrades ncrs (and
 # if Nautilus itself was upgraded alongside). RPM posttrans runs only for the
 # *current* transaction, so the .deb's dpkg-trigger behavior is NOT reproduced

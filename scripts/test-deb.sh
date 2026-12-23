@@ -87,6 +87,10 @@ if grep -Eq 'setcap cap_[a-z_]+[=+][a-z]+ /usr/bin/ncrs' <<<"$POSTINST"; then
 else
     pass "postinst grants no capability to /usr/bin/ncrs"
 fi
+check "postinst moves running daemons to the new binary" \
+    grep -q '/usr/libexec/ncrs/ncrs-restart-daemons || true' <<<"$POSTINST"
+check "prerm reports daemons still running on removal" \
+    sh -c "dpkg-deb --ctrl-tarfile '$DEB' | tar -xO ./prerm | grep -q 'ncrs-restart-daemons removed'"
 check "triggers on setcap arriving later (libcap2-bin)" \
     sh -c "dpkg-deb --ctrl-tarfile '$DEB' | tar -xO ./triggers | grep -q '^interest-noawait /usr/sbin/setcap$'"
 
@@ -98,6 +102,7 @@ REQUIRED=(
     ./usr/bin/ncrs-open
     ./usr/bin/ncrs-ctl
     ./usr/libexec/ncrs/ncrs-passthrough
+    ./usr/libexec/ncrs/ncrs-restart-daemons
     ./usr/bin/ncrs-search-provider
     ./usr/lib/systemd/user/ncrs.service
     ./usr/lib/systemd/user/ncrs@.service
@@ -245,6 +250,18 @@ if $CONTAINER; then
             # The helper only runs when ncrs hands it its socket on fd 3.
             ! /usr/libexec/ncrs/ncrs-passthrough \$\$ 2>/dev/null || { echo 'FAIL: ncrs-passthrough ran without its socket'; exit 1; }
             $GUI_CHECKS
+            # An upgrade with a daemon running: one that cannot hand over (a
+            # stand-in binary here) is reported, never fatal, and left running;
+            # removal leaves it too. No user session exists in this container.
+            cp /usr/bin/sleep /usr/bin/ncrs
+            /usr/bin/ncrs 300 >/dev/null 2>&1 &
+            daemon=\$!
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /pkg.deb > /tmp/up.log 2>&1 || { cat /tmp/up.log; echo 'FAIL: upgrade with a running daemon failed'; exit 1; }
+            grep -q 'ncrs: could not restart the running service (PID '\$daemon /tmp/up.log || { cat /tmp/up.log; echo 'FAIL: the upgrade did not report the daemon it could not restart'; exit 1; }
+            kill -0 \$daemon || { echo 'FAIL: the upgrade killed a running daemon'; exit 1; }
+            DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq ncrs > /tmp/rm.log 2>&1 || { cat /tmp/rm.log; echo 'FAIL: removal with a running daemon failed'; exit 1; }
+            kill -0 \$daemon || { echo 'FAIL: removal killed a running daemon'; exit 1; }
+            kill \$daemon
             echo 'container checks OK'
         " && pass "clean install + smoke test in $IMAGE" || fail "clean install + smoke test in $IMAGE"
     fi

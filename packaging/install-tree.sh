@@ -72,6 +72,9 @@ install -Dm755 "$BIN_DIR/ncrs-ctl"                                       "$DEST/
 # set-uid: the capability comes from the file, the daemon spawns it.
 install -Dm755 "$BIN_DIR/ncrs-passthrough"                               "$DEST/usr/libexec/ncrs/ncrs-passthrough"
 install -Dm644 packaging/ncrs.service                                    "$DEST/usr/lib/systemd/user/ncrs.service"
+# Run by the maintainer scripts (and ncrs-gui) to move running daemons onto a
+# newly installed binary.
+install -Dm755 packaging/ncrs-restart-daemons                            "$DEST/usr/libexec/ncrs/ncrs-restart-daemons"
 # Template for secondary accounts (ncrs@<id>.service); nothing enables an instance.
 install -Dm644 packaging/ncrs@.service                                   "$DEST/usr/lib/systemd/user/ncrs@.service"
 install -Dm644 packaging/05-ncrs-quic.conf                               "$DEST/usr/lib/sysctl.d/05-ncrs-quic.conf"

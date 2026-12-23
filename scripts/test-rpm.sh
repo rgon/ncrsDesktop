@@ -112,6 +112,11 @@ else
     pass "post scriptlet does not globally enable ncrs.service"
 fi
 
+check "posttrans moves running daemons to the new binary" \
+    grep -Eq '/usr/libexec/ncrs/ncrs-restart-daemons \|\| true' <<<"$SCRIPTS"
+check "preun reports daemons still running on removal" \
+    grep -q 'ncrs-restart-daemons removed' <<<"$SCRIPTS"
+
 # ── File capabilities ───────────────────────────────────────────────────────
 # Only the passthrough helper carries one (%caps in the spec); the daemon none.
 echo "→ File capabilities"
@@ -138,6 +143,7 @@ REQUIRED=(
     /usr/bin/ncrs-open
     /usr/bin/ncrs-ctl
     /usr/libexec/ncrs/ncrs-passthrough
+    /usr/libexec/ncrs/ncrs-restart-daemons
     /usr/bin/ncrs-search-provider
     /usr/bin/cr3-thumbnailer
     /usr/lib/systemd/user/ncrs.service
@@ -274,6 +280,18 @@ if $CONTAINER; then
             # rpm applied the %caps itself; rpm -V would flag a missing one.
             rpm -V ncrs 2>/dev/null | grep -E ' /usr/(libexec/ncrs/ncrs-passthrough|bin/ncrs)$' | grep -q '^........P' && { echo 'FAIL: file capabilities do not match the package'; exit 1; }
             $GUI_CHECKS
+            # An upgrade with a daemon running: one that cannot hand over (a
+            # stand-in binary here) is reported, never fatal, and left running;
+            # removal leaves it too. No user session exists in this container.
+            cp \$(command -v sleep) /usr/bin/ncrs
+            /usr/bin/ncrs 300 >/dev/null 2>&1 &
+            daemon=\$!
+            rpm -U --force /pkg.rpm > /tmp/up.log 2>&1 || { cat /tmp/up.log; echo 'FAIL: upgrade with a running daemon failed'; exit 1; }
+            grep -q 'ncrs: could not restart the running service (PID '\$daemon /tmp/up.log || { cat /tmp/up.log; echo 'FAIL: the upgrade did not report the daemon it could not restart'; exit 1; }
+            kill -0 \$daemon || { echo 'FAIL: the upgrade killed a running daemon'; exit 1; }
+            rpm -e ncrs > /tmp/rm.log 2>&1 || { cat /tmp/rm.log; echo 'FAIL: removal with a running daemon failed'; exit 1; }
+            kill -0 \$daemon || { echo 'FAIL: removal killed a running daemon'; exit 1; }
+            kill \$daemon
             echo 'container checks OK'
         "
         if "$RUNTIME" run --rm -v "$RPM_ABS:/pkg.rpm:ro" "$IMAGE" bash -ec "$CONTAINER_SCRIPT"; then

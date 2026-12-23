@@ -146,7 +146,7 @@ jobs:
       # the single-account behaviour. Fake daemons on temp sockets, no desktop needed.
       - name: Test the Nautilus, search and thumbnailer adapters
         run: |
-          for d in shell_integration/file-managers/nautilus shell_integration/gnome-search shell_integration/thumbnailer; do
+          for d in shell_integration/file-managers/nautilus shell_integration/gnome-search shell_integration/thumbnailer packaging/tests; do
             python3 -I -m unittest discover -s "$d"
           done
 
