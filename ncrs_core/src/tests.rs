@@ -2724,6 +2724,7 @@ password: "pass"
 
     /// A one-shot server: answers its first request with `response` verbatim and
     /// counts the requests it served.
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
     fn one_shot_server(response: String) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
