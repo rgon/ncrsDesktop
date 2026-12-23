@@ -61,10 +61,12 @@ docker run -d --name "$DAV2" --network "$NET" --network-alias webdav2 -v "$P-dat
 # systemd as PID 1 without --privileged: SYS_ADMIN (mounts: FUSE, its own
 # cgroup tree), the fuse device, a private cgroup namespace whose cgroup2
 # boot.sh remounts writable (systemd delegates a subtree to the user manager),
-# tmpfs /run. Docker's default seccomp profile stays on.
+# tmpfs /run. SYS_PTRACE because a package's maintainer scripts, as root on a real
+# system, can read every user's /proc/<pid>/exe, which is how test-upgrade.sh's
+# restart script finds the daemons. Docker's default seccomp profile stays on.
 echo "[e2e-systemd] booting systemd"
 docker run -d --name "$SD" --hostname ncrs-sd --network "$NET" \
-    --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor=unconfined \
+    --cap-add SYS_ADMIN --cap-add SYS_PTRACE --device /dev/fuse --security-opt apparmor=unconfined \
     --cgroupns=private --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
     ${DOCKER_RUN_OPTS:-} -e container=docker "$IMG" >/dev/null || exit 2
 

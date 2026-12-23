@@ -145,7 +145,7 @@ ncrs`, while the test shell holds a writer and a reader open on the mount.
 scripts/e2e-systemd.sh          # ~1 min; KEEP=1 leaves the containers up
 ```
 
-The container runs without `--privileged`: `--cap-add SYS_ADMIN --device
+The container runs without `--privileged`: `--cap-add SYS_ADMIN --cap-add SYS_PTRACE --device
 /dev/fuse --security-opt apparmor=unconfined --cgroupns=private --tmpfs /run
 --tmpfs /run/lock --tmpfs /tmp`, and a two-line PID 1 wrapper remounts its
 cgroup2 tree read-write before exec'ing `/sbin/init`. No host path is mounted.
