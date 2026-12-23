@@ -6,8 +6,10 @@
 //! it *rarer* (a cache miss, a race with the prefetch, a size ncrs did not
 //! fill), never impossible. So when a thumbnailer process opens an uncached
 //! file, the FUSE layer refuses the open without touching the network and
-//! fetches the server-rendered preview into the cache instead. The browser then
-//! picks that up (the prefetch clears the fail entry and touches the file).
+//! fetches the server-rendered preview into the cache instead, then makes the
+//! browser read the file's info again (`preview::on_thumbnailer_refused`). A
+//! thumbnail that exists wins over the failure the browser records for the
+//! refused open, in whichever order the two are written.
 //! A file with no server preview keeps the thumbnailer's failure entry, so it
 //! is not retried.
 //!

@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -66,6 +65,17 @@ fn wanted_sizes() -> Vec<ThumbSize> {
     v
 }
 const API_TIMEOUT: Duration = Duration::from_secs(5);
+/// A retried fetch gets longer: a server that renders the preview on first request can take more than `API_TIMEOUT`.
+const RETRY_API_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pauses before the retry rounds of a directory batch's transient failures. Without them a failed file only got
+/// another try when the directory was listed again.
+const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(8)];
+/// No new retry is started once a batch has spent this long retrying, so a hanging server cannot hold a worker.
+const RETRY_BUDGET: Duration = Duration::from_secs(60);
+/// How long after a batch the files Nautilus gave up on meanwhile are looked for.
+const SETTLE_DELAY: Duration = Duration::from_secs(2);
+/// How long a caller waits for another caller's fetch of the same thumbnail.
+const SAME_FETCH_WAIT: Duration = Duration::from_secs(40);
 const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 // Server-cached previews (has_preview=true) are pre-generated JPEGs served as static
 // files — cheap for the server. Fetch up to 8 concurrently with only a tiny gap
@@ -121,6 +131,41 @@ impl Drop for FetchPermit {
     fn drop(&mut self) {
         *INFLIGHT_PREVIEW_FETCHES.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         PREVIEW_SLOT_FREED.notify_one();
+    }
+}
+
+// One fetch per thumbnail: the directory batch, the thumbnailer guard and the IPC thumbnailer can all want the same
+// file at once.
+static FETCHING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static FETCH_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+struct Claim(String);
+
+impl Claim {
+    fn set() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+        FETCHING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None` when someone else is already fetching `uri`.
+    fn try_new(uri: &str) -> Option<Claim> {
+        Self::set().get_or_insert_with(HashSet::new).insert(uri.to_string()).then(|| Claim(uri.to_string()))
+    }
+
+    /// Claims `uri`, waiting up to `wait` for the current owner to finish.
+    fn wait_for(uri: &str, wait: Duration) -> Option<Claim> {
+        let (mut set, _) = FETCH_DONE
+            .wait_timeout_while(Self::set(), wait, |s| s.as_ref().is_some_and(|s| s.contains(uri)))
+            .unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(HashSet::new).insert(uri.to_string()).then(|| Claim(uri.to_string()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(set) = Self::set().as_mut() {
+            set.remove(&self.0);
+        }
+        FETCH_DONE.notify_all();
     }
 }
 
@@ -275,24 +320,41 @@ fn xdg_thumb_path(file_uri: &str) -> PathBuf {
     xdg_thumb_path_sized(file_uri, ThumbSize::Normal)
 }
 
-/// Remove any XDG fail-cache entries for `file_uri` so Nautilus retries
-/// thumbnailing after the daemon successfully pre-fetches a preview.
-/// Each entry lives at `thumbnails/fail/<appname>/<md5>.png`.
-fn evict_fail_cache(file_uri: &str) {
-    let hash = format!("{:x}", md5::compute(file_uri));
-    let filename = format!("{}.png", hash);
+/// The XDG fail-cache entries for `file_uri`, at `<root>/<appname>/<md5>.png`.
+fn fail_entries(file_uri: &str) -> Vec<PathBuf> {
+    let filename = format!("{:x}.png", md5::compute(file_uri));
     let fail_root = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("thumbnails")
         .join("fail");
-    let Ok(apps) = std::fs::read_dir(&fail_root) else { return };
-    for app in apps.flatten() {
-        let entry = app.path().join(&filename);
-        if entry.exists() {
-            let _ = std::fs::remove_file(&entry);
-            log::debug!("evicted fail cache {}", entry.display());
-        }
+    let Ok(apps) = std::fs::read_dir(&fail_root) else { return Vec::new() };
+    apps.flatten().map(|app| app.path().join(&filename)).filter(|p| p.exists()).collect()
+}
+
+/// Remove any XDG fail-cache entries for `file_uri` so Nautilus retries
+/// thumbnailing after the daemon successfully pre-fetches a preview.
+fn evict_fail_cache(file_uri: &str) {
+    for entry in fail_entries(file_uri) {
+        let _ = std::fs::remove_file(&entry);
+        log::debug!("evicted fail cache {}", entry.display());
     }
+}
+
+/// Makes a file manager watching the parent directory read the file's info again, which is when it finds a thumbnail
+/// written since (GIO reports a thumbnail that exists over a fail entry, whichever was written first).
+///
+/// A chmod to the mode the file already has raises `IN_ATTRIB` and changes nothing: the FUSE `setattr` handler ignores
+/// the mode. An atime-only `utimensat` does not work for this: the kernel reports it as `IN_ACCESS`, which GIO's file
+/// monitor does not watch.
+fn nudge_file_manager(path: &Path) {
+    let res = std::fs::metadata(path).and_then(|m| std::fs::set_permissions(path, m.permissions()));
+    if let Err(e) = res {
+        log::debug!("thumbnail nudge {}: {}", path.display(), e);
+    }
+}
+
+fn mounted_path(mount_point: &Path, remote_path: &Path) -> PathBuf {
+    mount_point.join(remote_path.strip_prefix("/").unwrap_or(remote_path))
 }
 
 /// Public accessor for the XDG thumbnail cache path for a given file URI.
@@ -310,6 +372,7 @@ fn fetch_preview_bytes(
     remote_path: &Path,
     fileid: u64,
     px: u32,
+    timeout: Duration,
 ) -> Result<Vec<u8>, PreviewError> {
     let Some(_permit) = FetchPermit::acquire_timeout(PREVIEW_SLOT_WAIT) else {
         return Err(PreviewError::NoSlot);
@@ -323,7 +386,7 @@ fn fetch_preview_bytes(
     // a server whose `oc:fileid` is only a label (the suite's WebDAV mount, where the file's name is its id) names it by this path.
     let resp = creds.apply(
         client.get(&url)
-            .timeout(API_TIMEOUT)
+            .timeout(timeout)
             .query(&[("fileId", &fid_str as &str), ("file", &file as &str), ("x", &size as &str), ("y", &size as &str), ("a", "0")])
     )
     .send()
@@ -410,43 +473,45 @@ fn inject_png_text_chunks(png: &[u8], entries: &[(&str, &str)]) -> Option<Vec<u8
 
 // ── Public interface ──────────────────────────────────────────────────────────
 
-pub fn prefetch_thumbnail(
-    client: &crate::http_clients::DavClient,
-    base: &str,
-    creds: &crate::auth::Credentials,
-    mount_point: &Path,
+fn missing_sizes(uri: &str) -> Vec<ThumbSize> {
+    wanted_sizes().into_iter().filter(|s| !xdg_thumb_path_sized(uri, *s).exists()).collect()
+}
+
+/// What one fetch needs to know about the server and the mount.
+#[derive(Clone, Copy)]
+struct Server<'a> {
+    client: &'a crate::http_clients::DavClient,
+    base: &'a str,
+    creds: &'a crate::auth::Credentials,
+    mount_point: &'a Path,
+}
+
+/// Fetches and writes the missing thumbnail sizes of one file. `Err` is a failure worth another try (the caller decides
+/// whether to retry or to leave the file alone for a while); a final answer is recorded here.
+fn fetch_missing(
+    server: Server,
     remote_path: &Path,
     mtime: Option<SystemTime>,
-    fileid: Option<u64>,
-) {
-    let uri = file_uri(mount_point, remote_path);
-    let missing: Vec<ThumbSize> = wanted_sizes()
-        .into_iter()
-        .filter(|s| !xdg_thumb_path_sized(&uri, *s).exists())
-        .collect();
+    fileid: u64,
+    timeout: Duration,
+) -> Result<(), PreviewError> {
+    let uri = file_uri(server.mount_point, remote_path);
+    let missing = missing_sizes(&uri);
     let Some(fetch_px) = missing.iter().map(|s| s.px()).max() else {
-        return;
+        return Ok(());
     };
-
-    let Some(fileid) = fileid else {
-        log::debug!("thumbnail {}: no fileid, skipping", remote_path.display());
-        return;
-    };
-
-    if is_negatively_cached(fileid) {
-        log::debug!("thumbnail {}: fileId={} negatively cached, skipping", remote_path.display(), fileid);
-        return;
-    }
 
     let t_total = std::time::Instant::now();
-    let raw = match fetch_preview_bytes(client, base, creds, remote_path, fileid, fetch_px) {
+    let raw = match fetch_preview_bytes(server.client, server.base, server.creds, remote_path, fileid, fetch_px, timeout) {
         Ok(d) => d,
-        Err(e) => {
-            if let Some(ttl) = e.ttl() {
-                mark_negative(fileid, ttl);
-            }
+        Err(e @ PreviewError::NoPreview(_)) => {
+            mark_negative(fileid, NEGATIVE_CACHE_TTL);
             log::debug!("thumbnail {}: {}", remote_path.display(), e);
-            return;
+            return Ok(());
+        }
+        Err(e) => {
+            log::debug!("thumbnail {}: {}", remote_path.display(), e);
+            return Err(e);
         }
     };
     let t_after_fetch = t_total.elapsed().as_millis();
@@ -463,14 +528,14 @@ pub fn prefetch_thumbnail(
                 // The server answered 200 but what it sent cannot be decoded: it has no usable preview.
                 mark_negative(fileid, NEGATIVE_CACHE_TTL);
                 log::debug!("thumbnail {}: {}", remote_path.display(), e);
-                return;
+                return Ok(());
             }
         };
         let data = match inject_png_text_chunks(&png, &[("Thumb::URI", &uri), ("Thumb::MTime", &mtime_s)]) {
             Some(d) => d,
             None => {
                 log::debug!("thumbnail {}: inject_png_text_chunks failed (corrupt PNG?)", remote_path.display());
-                return;
+                return Ok(());
             }
         };
         let thumb = xdg_thumb_path_sized(&uri, *size);
@@ -482,12 +547,12 @@ pub fn prefetch_thumbnail(
         let tmp = thumb.with_extension("png.tmp");
         if let Err(e) = std::fs::write(&tmp, &data) {
             log::debug!("write thumbnail {}: {}", thumb.display(), e);
-            return;
+            return Ok(());
         }
         if let Err(e) = std::fs::rename(&tmp, &thumb) {
             log::debug!("rename thumbnail {}: {}", thumb.display(), e);
             let _ = std::fs::remove_file(&tmp);
-            return;
+            return Ok(());
         }
     }
     let t_after_convert = t_total.elapsed().as_millis();
@@ -496,39 +561,174 @@ pub fn prefetch_thumbnail(
     evict_fail_cache(&uri);
     log::debug!("thumbnail done fetch={}ms convert={}ms total={}ms {}", t_after_fetch, t_after_convert - t_after_fetch, t_total.elapsed().as_millis(), remote_path.display());
 
-    // Touch the file's atime on the FUSE mount (atime only, mtime unchanged so the
-    // XDG Thumb::MTime chunk stays valid). The FUSE setattr handler returns success
-    // without forwarding atime-only changes to the server, which causes the kernel
-    // to emit IN_ATTRIB via fsnotify. Nautilus's GFileMonitor sees the event,
-    // re-reads the file, finds the thumbnail in the XDG cache, and shows it — no
-    // F5 required.
-    let fuse_path = mount_point.join(remote_path.strip_prefix("/").unwrap_or(remote_path));
-    if let Ok(cstr) = std::ffi::CString::new(fuse_path.as_os_str().as_bytes()) {
-        let times = [
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-        ];
-        unsafe { libc::utimensat(libc::AT_FDCWD, cstr.as_ptr(), times.as_ptr(), 0); }
-    }
+    nudge_file_manager(&mounted_path(server.mount_point, remote_path));
+    Ok(())
 }
 
-fn prefetch_slow_path(
+/// The fileid to request a preview by, unless there is nothing to ask for.
+fn wanted_fileid(uri: &str, remote_path: &Path, fileid: Option<u64>) -> Option<u64> {
+    if missing_sizes(uri).is_empty() {
+        return None;
+    }
+    let Some(fileid) = fileid else {
+        log::debug!("thumbnail {}: no fileid, skipping", remote_path.display());
+        return None;
+    };
+    if is_negatively_cached(fileid) {
+        log::debug!("thumbnail {}: fileId={} negatively cached, skipping", remote_path.display(), fileid);
+        return None;
+    }
+    Some(fileid)
+}
+
+/// Fetches one file's thumbnail, once. A fetch of the same file already under way is waited for, not repeated.
+pub fn prefetch_thumbnail(
     client: &crate::http_clients::DavClient,
     base: &str,
     creds: &crate::auth::Credentials,
     mount_point: &Path,
-    items: &[&(PathBuf, Option<SystemTime>, bool, Option<u64>)],
-    interval: Duration,
-    active_streams: &AtomicUsize,
+    remote_path: &Path,
+    mtime: Option<SystemTime>,
+    fileid: Option<u64>,
 ) {
-    for (i, (path, mtime, _, fileid)) in items.iter().enumerate() {
+    let uri = file_uri(mount_point, remote_path);
+    if missing_sizes(&uri).is_empty() {
+        return;
+    }
+    let Some(_claim) = Claim::wait_for(&uri, SAME_FETCH_WAIT) else {
+        return;
+    };
+    // Asked only now: the fetch waited for may have written it, or found there is none.
+    let Some(fileid) = wanted_fileid(&uri, remote_path, fileid) else {
+        return;
+    };
+    // A transient failure is not remembered: a directory batch waiting on this fetch retries it.
+    let server = Server { client, base, creds, mount_point };
+    let _ = fetch_missing(server, remote_path, mtime, fileid, API_TIMEOUT);
+}
+
+/// The thumbnailer guard refused to let a thumbnailer read `remote_path`, so whoever started it is about to record a
+/// failure. Fills the thumbnail and tells the file manager to look again, also when the thumbnail was already there:
+/// its last look may have come before it. Never waits for another fetch; its owner nudges when it is done.
+pub fn on_thumbnailer_refused(
+    client: &crate::http_clients::DavClient,
+    base: &str,
+    creds: &crate::auth::Credentials,
+    mount_point: &Path,
+    remote_path: &Path,
+    mtime: Option<SystemTime>,
+    fileid: Option<u64>,
+) {
+    let uri = file_uri(mount_point, remote_path);
+    if missing_sizes(&uri).is_empty() {
+        evict_fail_cache(&uri);
+        nudge_file_manager(&mounted_path(mount_point, remote_path));
+        return;
+    }
+    let Some(_claim) = Claim::try_new(&uri) else {
+        return;
+    };
+    let Some(fileid) = wanted_fileid(&uri, remote_path, fileid) else {
+        return;
+    };
+    // A transient failure is not remembered: a directory batch waiting on this fetch retries it.
+    let server = Server { client, base, creds, mount_point };
+    let _ = fetch_missing(server, remote_path, mtime, fileid, API_TIMEOUT);
+}
+
+type Entry = (PathBuf, Option<SystemTime>, bool, Option<u64>);
+
+/// A directory entry whose fetch failed in a way worth another try.
+struct Failed<'a> {
+    entry: &'a Entry,
+    fileid: u64,
+    error: PreviewError,
+}
+
+fn attempt<'a>(server: Server, entry: &'a Entry, timeout: Duration) -> Option<Failed<'a>> {
+    let (path, mtime, _, fileid) = entry;
+    let uri = file_uri(server.mount_point, path);
+    if missing_sizes(&uri).is_empty() {
+        return None;
+    }
+    // The thumbnailer guard or the IPC thumbnailer may be on it: see how that ends, and take over if it failed.
+    let _claim = Claim::wait_for(&uri, SAME_FETCH_WAIT)?;
+    let fileid = wanted_fileid(&uri, path, *fileid)?;
+    fetch_missing(server, path, *mtime, fileid, timeout)
+        .err()
+        .map(|error| Failed { entry, fileid, error })
+}
+
+fn wait_for_streams(active_streams: &AtomicUsize) {
+    while active_streams.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Fetches `entries`, `width` at a time with `gap` between groups; returns what is worth retrying.
+fn fetch_group<'a>(
+    server: Server,
+    entries: &[&'a Entry],
+    width: usize,
+    gap: Duration,
+    timeout: Duration,
+    active_streams: &AtomicUsize,
+) -> Vec<Failed<'a>> {
+    let mut failed = Vec::new();
+    for (i, chunk) in entries.chunks(width).enumerate() {
         if i > 0 {
-            std::thread::sleep(interval);
+            std::thread::sleep(gap);
         }
-        while active_streams.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(500));
+        wait_for_streams(active_streams);
+        if let [entry] = chunk {
+            failed.extend(attempt(server, entry, timeout));
+            continue;
         }
-        prefetch_thumbnail(client, base, creds, mount_point, path, *mtime, *fileid);
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = chunk.iter().map(|entry| s.spawn(move || attempt(server, entry, timeout))).collect();
+            failed.extend(jobs.into_iter().filter_map(|j| j.join().ok().flatten()));
+        });
+    }
+    failed
+}
+
+/// Runs `retry` over `failed` once per delay, until nothing fails or `budget` is spent; returns what still fails.
+fn with_retries<T>(mut failed: Vec<T>, delays: &[Duration], budget: Duration, mut retry: impl FnMut(Vec<T>) -> Vec<T>) -> Vec<T> {
+    let started = Instant::now();
+    for delay in delays {
+        if failed.is_empty() || started.elapsed() >= budget {
+            break;
+        }
+        std::thread::sleep(*delay);
+        failed = retry(failed);
+    }
+    failed
+}
+
+/// `fetch_group` plus the retry rounds, keeping the group's own width and pacing.
+fn fetch_with_retries(server: Server, entries: &[&Entry], width: usize, gap: Duration, active_streams: &AtomicUsize) {
+    let failed = fetch_group(server, entries, width, gap, API_TIMEOUT, active_streams);
+    let left = with_retries(failed, &RETRY_DELAYS, RETRY_BUDGET, |failed| {
+        let again: Vec<&Entry> = failed.iter().map(|f| f.entry).collect();
+        fetch_group(server, &again, width, gap, RETRY_API_TIMEOUT, active_streams)
+    });
+    for f in left {
+        if let Some(ttl) = f.error.ttl() {
+            mark_negative(f.fileid, ttl);
+        }
+    }
+}
+
+/// Catches a file manager that recorded a failure after its thumbnail had arrived, or missed the nudge sent then
+/// (it had not listed the file yet): one look, `SETTLE_DELAY` after the batch.
+fn settle(mount_point: &Path, entries: &[Entry]) {
+    std::thread::sleep(SETTLE_DELAY);
+    for (path, ..) in entries {
+        let uri = file_uri(mount_point, path);
+        if missing_sizes(&uri).is_empty() && !fail_entries(&uri).is_empty() {
+            evict_fail_cache(&uri);
+            nudge_file_manager(&mounted_path(mount_point, path));
+        }
     }
 }
 
@@ -537,9 +737,10 @@ pub fn prefetch_directory_thumbnails(
     base: &str,
     creds: &crate::auth::Credentials,
     mount_point: &Path,
-    entries: &[(PathBuf, Option<SystemTime>, bool, Option<u64>)],
+    entries: &[Entry],
     active_streams: &Arc<AtomicUsize>,
 ) {
+    let server = Server { client, base, creds, mount_point };
     // nc:has-preview=true → server already has a cached preview, request is fast.
     let server_cached: Vec<_> = entries.iter()
         .filter(|(_, _, has_preview, _)| *has_preview)
@@ -563,29 +764,22 @@ pub fn prefetch_directory_thumbnails(
         .filter(|(path, _, has_preview, _)| !*has_preview && !is_raw_image(path) && !is_audio(path) && is_previewable(path))
         .collect();
 
-    // ── Fast path: server-cached previews (batch, short gap) ────────────────
-    for (i, chunk) in server_cached.chunks(THUMB_BATCH).enumerate() {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(THUMB_BATCH_GAP_MS));
-        }
-        while active_streams.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        std::thread::scope(|s| {
-            for (path, mtime, _, fileid) in chunk {
-                s.spawn(|| {
-                    prefetch_thumbnail(client, base, creds, mount_point, path, *mtime, *fileid);
-                });
-            }
-        });
-    }
+    let had_work = entries.iter().any(|(path, ..)| {
+        let uri = file_uri(mount_point, path);
+        !missing_sizes(&uri).is_empty() || !fail_entries(&uri).is_empty()
+    });
 
+    // ── Fast path: server-cached previews (batch, short gap) ────────────────
+    fetch_with_retries(server, &server_cached, THUMB_BATCH, Duration::from_millis(THUMB_BATCH_GAP_MS), active_streams);
     // ── Slow path RAW: expensive ImageMagick decoding, one at a time ────────────
-    prefetch_slow_path(client, base, creds, mount_point, &on_demand_raw,
-        Duration::from_secs(RAW_THUMB_INTERVAL_SECS), active_streams);
+    fetch_with_retries(server, &on_demand_raw, 1, Duration::from_secs(RAW_THUMB_INTERVAL_SECS), active_streams);
     // ── Slow path other (PDF, video, audio): cheaper server-side, tighter gap ──
-    prefetch_slow_path(client, base, creds, mount_point, &on_demand_previewable,
+    fetch_with_retries(server, &on_demand_previewable, 1,
         Duration::from_millis(ON_DEMAND_PREVIEWABLE_INTERVAL_MS), active_streams);
+
+    if had_work {
+        settle(mount_point, entries);
+    }
 }
 
 #[cfg(test)]
@@ -702,6 +896,69 @@ mod tests {
         assert_eq!(classify_status(404).ttl(), Some(NEGATIVE_CACHE_TTL));
         assert_eq!(classify_status(503).ttl(), Some(TRANSIENT_CACHE_TTL));
         assert_eq!(PreviewError::NoSlot.ttl(), None);
+    }
+
+    #[test]
+    fn nudge_raises_an_attribute_event_and_keeps_mode_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        // SAFETY: plain inotify syscalls on a fd and buffer owned by this test.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK) };
+        assert!(fd >= 0);
+        let cdir = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(unsafe { libc::inotify_add_watch(fd, cdir.as_ptr(), libc::IN_ATTRIB | libc::IN_MODIFY) } >= 0);
+
+        nudge_file_manager(&file);
+
+        let mut buf = [0u8; 512];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        unsafe { libc::close(fd) };
+        assert!(n >= 16, "the file monitor must see an event");
+        let mask = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+        assert_eq!(mask & (libc::IN_ATTRIB | libc::IN_MODIFY), libc::IN_ATTRIB);
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(after.modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn one_claim_per_thumbnail_and_waiters_get_it_after_the_owner() {
+        let uri = "file:///claim-test/a.jpg";
+        let first = Claim::try_new(uri).expect("free");
+        assert!(Claim::try_new(uri).is_none());
+        assert!(Claim::wait_for(uri, Duration::from_millis(20)).is_none(), "owner still busy");
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| Claim::wait_for(uri, Duration::from_secs(5)).is_some());
+            drop(first);
+            assert!(waiter.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn retries_only_what_still_fails_and_stops_when_done() {
+        let delays = [Duration::ZERO; 3];
+        let mut rounds = Vec::new();
+        let left = with_retries(vec![1u32, 2, 3], &delays, Duration::from_secs(60), |f| {
+            rounds.push(f.clone());
+            f.into_iter().filter(|n| *n > rounds.len() as u32 + 1).collect()
+        });
+        assert!(left.is_empty());
+        assert_eq!(rounds, vec![vec![1, 2, 3], vec![3]]);
+    }
+
+    #[test]
+    fn retries_are_bounded_by_rounds_and_budget() {
+        let delays = [Duration::ZERO; 3];
+        let mut n = 0;
+        let left = with_retries(vec![()], &delays, Duration::from_secs(60), |f| { n += 1; f });
+        assert_eq!((n, left.len()), (3, 1));
+        let left = with_retries(vec![()], &delays, Duration::ZERO, |_| panic!("budget spent"));
+        assert_eq!(left.len(), 1);
     }
 
     #[test]

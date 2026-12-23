@@ -220,3 +220,15 @@ sockets dropped nothing: the loss was on the path. The read clients therefore
 cap the window at `H3_STREAM_RECEIVE_WINDOW` (2 MiB, about 870 spans), which
 also measured faster, because no connection is torn down mid-window. Don't
 raise it without a loss test against a real server.
+
+## 6. A thumbnail written late is invisible until the file manager is told
+
+Nautilus (46) reads a file's thumbnail state only when it (re)reads the file's
+info. After its own thumbnailer fails it repaints but does not re-read, so the
+generic icon stays even with a good thumbnail in the cache. It re-reads on the
+directory monitor's "attribute changed", which GIO derives from `IN_ATTRIB`
+only. An atime-only `utimensat` raises `IN_ACCESS`, which GIO does not watch, so
+it does nothing; `preview::nudge_file_manager` chmods the file to the mode it
+already has instead. GIO reports an existing thumbnail ahead of a
+`fail/gnome-thumbnail-factory` entry, so the order the two were written in does
+not matter once the info is re-read.

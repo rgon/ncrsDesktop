@@ -42,12 +42,12 @@ graph LR
 | `stream` | 8 (= `DOWNLOAD_CONNECTIONS`) | 8 | foreground: runs on in its `read` worker; look-ahead: dropped | read-ahead window bodies after their READ was answered, and look-ahead windows (whose slot is taken before submission, so they never wait for one here) |
 | `dns` | 2 | 64 | lookup fails with a typed refusal (read path: EAGAIN, never offline) | host lookups for every reqwest client the daemon builds (`http_clients::PooledResolver`: one lookup in flight per host, 45 s cache, then the previous answer served at once while one refresh runs, and kept on failure; fresh periods end on going offline), instead of each client runtime's own blocking pool. `ncrs-open` and the GUI keep reqwest's resolver in their own processes |
 | `list` | 16 | 2048 | error (stale listing served if cached) | streaming lists, soft-TTL refreshes |
-| `bg` | 4 | 256 | dropped | revalidation on read, prefetch, GIO temp purge, chunk-upload abort |
+| `bg` | 4 | 256 | dropped | revalidation on read, prefetch, GIO temp purge, chunk-upload abort, thumbguard's server-preview fetch |
 | `mutate` | 16 | unbounded | journal replays it | PUT/MKCOL/DELETE/MOVE commits (`PathSeq` FIFO; see `path_seq.rs`) |
 | `notify` | 1 | 8192 | dropped (entry times out) | every `inval_inode` / `inval_entry` / `delete` to the kernel |
 | `ipc` | 64 | 0 | connection closed | one per connected IPC client |
 | `housekeeping` | 3 | 16 | disarmed, retried later | dir-cache saver, journal replay, reconnect revalidation |
-| `thumb` | 2 | 64 | dropped | thumbnail prefetch batches; thumbguard's server-preview fetch |
+| `thumb` | 2 | 64 | dropped | thumbnail prefetch batches, with their retry rounds and settle pass |
 | `user` | 4 | 4096 | dropped | IPC-requested KEEP / PREFETCH |
 | `chunk` | 2 | 1024 | sent with the rest at close (disk low: inline in `write`) | early chunk PUTs of large files still being written, one chunk per job (`run_chunk_pump`); each takes a `Throttle` slot |
 

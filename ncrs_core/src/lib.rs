@@ -5600,30 +5600,46 @@ impl NextCloudFs {
     pub fn thumbnail_callback(&self) -> ipc::ThumbnailCallback {
         let conn = self.conn.clone();
         let fileids = self.fileids.clone();
-        let thumb_inflight = self.thumb_inflight.clone();
         Arc::new(move |remote_path: PathBuf| {
-            let already_inflight = !thumb_inflight.safe_lock().insert(remote_path.clone());
-            if !already_inflight {
-                let fileid = fileids.safe_read().get(&remote_path).copied();
-                let mount_path = conn.mount_point.join(
-                    remote_path.strip_prefix("/").unwrap_or(&remote_path)
-                );
-                let mtime = std::fs::metadata(&mount_path).ok()
-                    .and_then(|m| m.modified().ok());
-                crate::preview::prefetch_thumbnail(
-                    &conn.clients.h2(),
-                    &conn.base_url,
-                    &conn.creds,
-                    &conn.mount_point,
-                    &remote_path,
-                    mtime,
-                    fileid,
-                );
-                thumb_inflight.safe_lock().remove(&remote_path);
-            }
+            let fileid = fileids.safe_read().get(&remote_path).copied();
+            let mount_path = conn.mount_point.join(
+                remote_path.strip_prefix("/").unwrap_or(&remote_path)
+            );
+            let mtime = std::fs::metadata(&mount_path).ok()
+                .and_then(|m| m.modified().ok());
+            // A fetch of this file already under way is waited for, so the answer is about the finished thumbnail.
+            crate::preview::prefetch_thumbnail(
+                &conn.clients.h2(),
+                &conn.base_url,
+                &conn.creds,
+                &conn.mount_point,
+                &remote_path,
+                mtime,
+                fileid,
+            );
             let uri = crate::preview::file_uri(&conn.mount_point, &remote_path);
             crate::preview::xdg_thumbnail_path(&uri).exists()
         })
+    }
+
+    /// The thumbnailer guard's job after refusing an open of `remote_path`. Stats and touches the file through this
+    /// mount, so it must run off the FUSE workers.
+    fn thumbnail_refused_job(&self, remote_path: PathBuf) -> impl FnOnce() + Send + 'static {
+        let conn = self.conn.clone();
+        let fileid = self.fileids.safe_read().get(&remote_path).copied();
+        move || {
+            let mount_path = conn.mount_point.join(remote_path.strip_prefix("/").unwrap_or(&remote_path));
+            let mtime = std::fs::metadata(&mount_path).ok().and_then(|m| m.modified().ok());
+            crate::preview::on_thumbnailer_refused(
+                &conn.clients.h2(),
+                &conn.base_url,
+                &conn.creds,
+                &conn.mount_point,
+                &remote_path,
+                mtime,
+                fileid,
+            );
+        }
     }
 }
 
@@ -7252,13 +7268,10 @@ impl NextCloudFs {
             let policy = desktop::policy();
             if let Some(who) = desktop::thumbguard::thumbnailer_process(req.pid(), &policy.thumbnailer_guard) {
                 log::info!("THUMBGUARD refused {} to {}; fetching the server preview", path.display(), who);
-                let fetch = self.thumbnail_callback();
-                let remote = path.clone();
-                // Off the FUSE worker: the prefetch stats and touches the file
-                // through this same mount. A dropped job costs one thumbnail.
-                let _ = bg::THUMB.submit(move || {
-                    fetch(remote);
-                });
+                // Off the FUSE worker: the job stats and touches the file
+                // through this same mount. Not on `thumb`, whose workers can be
+                // minutes into a directory batch. A dropped job costs one thumbnail.
+                let _ = bg::BACKGROUND.submit(self.thumbnail_refused_job(path.clone()));
                 reply.error(Errno::EACCES);
                 return;
             }
