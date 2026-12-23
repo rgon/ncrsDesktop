@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.96](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.95...ncrs-v0.1.96) (2026-12-23)
+
+
+### Bug Fixes
+
+* **core:** a server without notify_push is probed again every ten minutes and said once at info, not warned about every minute ([7a4898b](https://github.com/rgon/ncrsDesktop/commit/7a4898b05a4bd1f6fa502b44035d5466ccc3ca4f))
+* **core:** only a server answer of "no preview" is cached for an hour; a timeout, rate limit or busy server retries after a minute ([07d1fce](https://github.com/rgon/ncrsDesktop/commit/07d1fcec14f7dacb57896a53a60303de86cb41df))
+* **core:** preview requests use the plain TCP client, so the redirect to the image host never depends on that host speaking HTTP/3 ([357c5f4](https://github.com/rgon/ncrsDesktop/commit/357c5f45e9e95b3baced056746c33b7bcf2ccb11))
+
 ## [0.1.95](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.94...ncrs-v0.1.95) (2026-12-22)
 
 
