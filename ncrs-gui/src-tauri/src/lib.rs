@@ -298,6 +298,34 @@ async fn start_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) ->
     Ok(())
 }
 
+/// Tray "Disconnect and exit": unmounts and stops every account, then quits. An account
+/// that cannot be disconnected (a file still open) stays mounted, and the app stays up.
+async fn disconnect_and_exit(app: AppHandle, reg: Arc<Registry>) {
+    let mut failed = false;
+    for acct in reg.all() {
+        match stop_daemon(&acct).await {
+            Ok(()) => {
+                acct.next_generation(); // ends this account's attach loops
+                acct.start_failed.store(false, std::sync::atomic::Ordering::SeqCst);
+                set_state(&app, &acct, SyncState::Unmounted);
+            }
+            Err(msg) => {
+                failed = true;
+                log::warn!("disconnect {}: {}", acct.id, msg);
+                app.notification()
+                    .builder()
+                    .title(format!("Could not disconnect {}", acct.display_name()))
+                    .body(msg)
+                    .show()
+                    .ok();
+            }
+        }
+    }
+    if !failed {
+        app.exit(0);
+    }
+}
+
 /// Stop one account's daemon and unmount it cleanly; no other account is touched.
 /// Refuses (and leaves it mounted) while a program still has files open there.
 #[tauri::command]
@@ -310,29 +338,27 @@ async fn stop_account(app: AppHandle, reg: Reg<'_>, account: Option<String>) -> 
     Ok(())
 }
 
-/// Brings `acct`'s daemon down: its systemd unit when that is what runs it, otherwise a
-/// clean unmount (the daemon exits when its mount goes). Never a lazy detach.
+/// Brings `acct`'s daemon down: a clean unmount first, then its systemd unit if it is
+/// still running. Never a lazy detach, and a busy mount is refused before anything is
+/// stopped: stopping the unit alone would cut off open files and leave a dead mount.
 async fn stop_daemon(acct: &Acct) -> Result<(), String> {
+    let loaded = acct.mount_options.lock().unwrap().as_ref().map(|o| o.mount_point.clone());
+    let mp = loaded
+        .or_else(|| accounts::load_config_for(&acct.id).ok().map(|o| o.mount_point))
+        .map(|p| p.to_string_lossy().into_owned());
+    if let Some(mp) = mp {
+        let clean = tokio::task::spawn_blocking(move || !daemon::is_fuse_mounted(&mp) || try_clean_unmount(&mp))
+            .await
+            .unwrap_or(false);
+        if !clean {
+            return Err("The mount is still in use by another program — close whatever has a file open there and try again".into());
+        }
+    }
     let unit = acct.unit();
-    let stopped = tokio::task::spawn_blocking(move || daemon::stop_service(&unit))
+    tokio::task::spawn_blocking(move || daemon::stop_service(&unit))
         .await
         .map_err(|e| e.to_string())??;
-    if stopped {
-        return Ok(());
-    }
-    let mp = acct
-        .mount_options
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|o| o.mount_point.to_string_lossy().into_owned());
-    let Some(mp) = mp else { return Ok(()) };
-    let clean = tokio::task::spawn_blocking(move || !daemon::is_fuse_mounted(&mp) || try_clean_unmount(&mp)).await.unwrap_or(false);
-    if clean {
-        Ok(())
-    } else {
-        Err("The mount is still in use by another program — close whatever has a file open there and try again".into())
-    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1393,10 +1419,12 @@ fn extract_dir_param(url: &str) -> Option<String> {
 
 type TrayMenu = tauri::menu::Menu<tauri_runtime_wry::Wry<EventLoopMessage>>;
 
-/// The one tray menu: Open, one Pause/Remount entry per account, the plugins' items, Exit.
+/// The one tray menu: Open, one Pause/Remount entry per account, the plugins' items, and the
+/// two ways out: close the icon only, or disconnect every account and exit.
 fn build_tray_menu(app: &AppHandle, accounts: &[tray::TrayAccount]) -> Result<TrayMenu, tauri::Error> {
     let about_i = MenuItem::with_id(app, "about", "Open ncRS", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Exit Nextcloud", true, None::<&str>)?;
+    let close_i = MenuItem::with_id(app, "close", "Close tray icon (keep syncing)", true, None::<&str>)?;
+    let disconnect_i = MenuItem::with_id(app, "disconnect", "Disconnect and exit", true, None::<&str>)?;
 
     let mut builder = MenuBuilder::new(app)
         .id("tray-menu")
@@ -1418,7 +1446,8 @@ fn build_tray_menu(app: &AppHandle, accounts: &[tray::TrayAccount]) -> Result<Tr
 
     builder
         .separator()
-        .item(&quit_i)
+        .item(&close_i)
+        .item(&disconnect_i)
         .build()
 }
 
@@ -1523,8 +1552,7 @@ extern "C" fn on_terminate(_sig: libc::c_int) {
 /// Without this, `systemctl --user stop`, a logout, or a plain `kill` left
 /// `~/Nextcloud` as a dead (ENOTCONN) mount until the next start — recoverable,
 /// since `prepare_mount_point` detaches a stale mount when it comes back up, but
-/// until then every `ls` in the user's home tree trips over it. The tray's Exit
-/// item already unmounts cleanly; this routes signals through the same path.
+/// until then every `ls` in the user's home tree trips over it.
 fn install_shutdown_handlers(reg: Arc<Registry>) {
     unsafe {
         libc::signal(libc::SIGTERM, on_terminate as *const () as usize);
@@ -1542,7 +1570,7 @@ fn install_shutdown_handlers(reg: Arc<Registry>) {
     });
 }
 
-/// The tray-quit unmount, reused for signal shutdown. One account at a time: a busy
+/// The signal-shutdown unmount. One account at a time: a busy
 /// mount of one never keeps another from being left in order.
 fn graceful_unmount(acct: &AccountState) {
     // Attach mode (or the account's systemd unit): the mount belongs to a daemon
@@ -1776,14 +1804,12 @@ pub fn run() {
             let id = event.id.as_ref();
             if id == "about" {
                 open_main_window(app);
-            } else if id == "quit" {
-                // Each account on its own: one the GUI spawned is unmounted cleanly;
-                // an external or systemd-supervised daemon keeps running untouched.
-                // (Never a lazy detach: see graceful_unmount.)
-                for acct in registry_menu.all() {
-                    graceful_unmount(&acct);
-                }
+            } else if id == "close" {
+                // Daemons and mounts are left as they are, ours or not; the next
+                // start attaches to them.
                 app.exit(0);
+            } else if id == "disconnect" {
+                spawn(disconnect_and_exit(app.clone(), registry_menu.clone()));
             } else if let Some((action, account_id)) = tray::parse_menu_id(id) {
                 let Some(acct) = registry_menu.get(account_id.as_str()) else { return };
                 match action {
