@@ -165,7 +165,8 @@ mod tests {
         }
         assert_eq!(parse_menu_id("pause"), Some((TrayAction::Pause, AccountId::primary())));
         assert_eq!(parse_menu_id("remount"), Some((TrayAction::Remount, AccountId::primary())));
-        assert_eq!(parse_menu_id("quit"), None);
+        assert_eq!(parse_menu_id("close"), None);
+        assert_eq!(parse_menu_id("disconnect"), None);
         assert_eq!(parse_menu_id("pause:Bad Id"), None);
         assert_eq!(parse_menu_id("nc_passwords:open"), None);
     }
