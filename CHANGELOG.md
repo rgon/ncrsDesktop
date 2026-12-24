@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.99](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.98...ncrs-v0.1.99) (2026-12-24)
+
+
+### Features
+
+* **gui:** replace the tray "Exit Nextcloud" item with "Close tray icon (keep syncing)" and "Disconnect and exit", which unmounts before stopping the daemons ([93ad87f](https://github.com/rgon/ncrsDesktop/commit/93ad87ffbce7c9743dbe559ddc705905f66e7b22))
+
 ## [0.1.98](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.97...ncrs-v0.1.98) (2026-12-23)
 
 
