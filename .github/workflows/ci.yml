@@ -239,15 +239,21 @@ jobs:
       # docker command is one double-quoted host string), so the root-owned
       # files rpmbuild drops into the bind-mounted dist/ come back
       # runner-owned — same trick as the KF6-in-trixie step above.
+      # The install is retried: while Tumbleweed publishes a snapshot, its mirrors
+      # can disagree and leave the dependencies unresolvable for a few minutes.
       # keep in sync with packaging/ncrs.spec §6.2 BuildRequires
       - name: Build RPM from source (Tumbleweed)
         run: |
           docker run --rm -v "$PWD":/src -w /src opensuse/tumbleweed bash -ec "
-            zypper -n install --no-recommends \
-              rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
-              fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
-              librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
-              kf6-kio-devel kf6-kcoreaddons-devel nodejs pnpm git
+            for attempt in 1 2 3 4 5; do
+              zypper -n refresh && zypper -n install --no-recommends \
+                rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
+                fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
+                librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
+                kf6-kio-devel kf6-kcoreaddons-devel nodejs pnpm git && break
+              [ \$attempt -lt 5 ] || exit 1
+              sleep 120
+            done
             git config --global --add safe.directory /src
             bash scripts/build-rpm.sh --out-dir dist
             chown -R $(id -u):$(id -g) dist"
@@ -362,15 +368,21 @@ jobs:
       # Rebuild the .rpm from source, exactly as the `rpm` job does. The binary
       # cache only restores what the build job saved, so the .rpm that job built
       # never reaches here; this job has to produce its own before uploading.
+      # The install is retried: while Tumbleweed publishes a snapshot, its mirrors
+      # can disagree and leave the dependencies unresolvable for a few minutes.
       # keep in sync with packaging/ncrs.spec §6.2 BuildRequires
       - name: Build RPM from source (Tumbleweed)
         run: |
           docker run --rm -v "$PWD":/src -w /src opensuse/tumbleweed bash -ec "
-            zypper -n install --no-recommends \
-              rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
-              fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
-              librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
-              kf6-kio-devel kf6-kcoreaddons-devel nodejs pnpm git
+            for attempt in 1 2 3 4 5; do
+              zypper -n refresh && zypper -n install --no-recommends \
+                rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
+                fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
+                librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
+                kf6-kio-devel kf6-kcoreaddons-devel nodejs pnpm git && break
+              [ \$attempt -lt 5 ] || exit 1
+              sleep 120
+            done
             git config --global --add safe.directory /src
             bash scripts/build-rpm.sh --out-dir dist
             chown -R $(id -u):$(id -g) dist"
@@ -383,14 +395,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${{ needs.release-please.outputs.tag_name }}"
-          gh release upload "$tag" dist/*.deb dist/*.rpm
+          gh release upload "$tag" dist/*.deb dist/*.rpm --clobber
           gh release edit "$tag" --draft=false
 
-      - name: Delete draft release on failure
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete "${{ needs.release-please.outputs.tag_name }}" --yes || true
+      # A failed run leaves the release as a draft on purpose: "Re-run failed
+      # jobs" reuses release-please's outputs and needs the draft to upload to.
 
   release-pr:
     # Open/refresh the release PR, now that build-release has published the tag
