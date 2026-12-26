@@ -256,6 +256,11 @@ if $CONTAINER; then
                 sed -i 's/^[[:space:]]*rpm\.install\.excludedocs[[:space:]]*=.*/rpm.install.excludedocs = no/' /etc/zypp/zypp.conf
                 grep -q '^rpm\.install\.excludedocs' /etc/zypp/zypp.conf || echo 'rpm.install.excludedocs = no' >> /etc/zypp/zypp.conf
             fi
+            # A dated Tumbleweed image installs from its own frozen snapshot; the
+            # rolling repository can be mid-publish. No-op on other images. With
+            # :latest the snapshot may not be out yet: keep the image's own repos.
+            cp -a /etc/zypp/repos.d /tmp/repos.d
+            bash /pin-repos.sh || { rm -f /etc/zypp/repos.d/*; cp -a /tmp/repos.d/. /etc/zypp/repos.d/; }
             zypper --no-gpg-checks -n install --allow-unsigned-rpm /pkg.rpm
             echo 'installed OK'
             test -x /usr/bin/ncrs-ctl || { echo 'FAIL: ncrs-ctl missing'; exit 1; }
@@ -294,7 +299,8 @@ if $CONTAINER; then
             kill \$daemon
             echo 'container checks OK'
         "
-        if "$RUNTIME" run --rm -v "$RPM_ABS:/pkg.rpm:ro" "$IMAGE" bash -ec "$CONTAINER_SCRIPT"; then
+        if "$RUNTIME" run --rm -v "$RPM_ABS:/pkg.rpm:ro" \
+            -v "$REPO_ROOT/scripts/tumbleweed-pin-repos.sh:/pin-repos.sh:ro" "$IMAGE" bash -ec "$CONTAINER_SCRIPT"; then
             pass "clean install + smoke test in $IMAGE"
         else
             fail "clean install + smoke test in $IMAGE"
