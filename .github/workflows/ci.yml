@@ -241,12 +241,15 @@ jobs:
       # runner-owned — same trick as the KF6-in-trixie step above.
       # The install is retried: while Tumbleweed publishes a snapshot, its mirrors
       # can disagree and leave the dependencies unresolvable for a few minutes.
+      # --allow-downgrade: the image can ship a newer library than the repository's
+      # matching -devel package (libnghttp2 1.72 against libnghttp2-devel 1.71),
+      # which retrying does not fix and `zypper -n` cancels on by default.
       # keep in sync with packaging/ncrs.spec §6.2 BuildRequires
       - name: Build RPM from source (Tumbleweed)
         run: |
           docker run --rm -v "$PWD":/src -w /src opensuse/tumbleweed bash -ec "
             for attempt in 1 2 3 4 5; do
-              zypper -n refresh && zypper -n install --no-recommends \
+              zypper -n refresh && zypper -n install --no-recommends --allow-downgrade \
                 rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
                 fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
                 librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
@@ -370,12 +373,15 @@ jobs:
       # never reaches here; this job has to produce its own before uploading.
       # The install is retried: while Tumbleweed publishes a snapshot, its mirrors
       # can disagree and leave the dependencies unresolvable for a few minutes.
+      # --allow-downgrade: the image can ship a newer library than the repository's
+      # matching -devel package (libnghttp2 1.72 against libnghttp2-devel 1.71),
+      # which retrying does not fix and `zypper -n` cancels on by default.
       # keep in sync with packaging/ncrs.spec §6.2 BuildRequires
       - name: Build RPM from source (Tumbleweed)
         run: |
           docker run --rm -v "$PWD":/src -w /src opensuse/tumbleweed bash -ec "
             for attempt in 1 2 3 4 5; do
-              zypper -n refresh && zypper -n install --no-recommends \
+              zypper -n refresh && zypper -n install --no-recommends --allow-downgrade \
                 rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
                 fuse3-devel libopenssl-devel gtk3-devel webkitgtk3-devel \
                 librsvg-devel cmake kf6-extra-cmake-modules qt6-base-devel \
