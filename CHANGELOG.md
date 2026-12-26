@@ -1,24 +1,6 @@
 # Changelog
 
-## [0.1.101](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.100...ncrs-v0.1.101) (2026-12-26)
-
-
-### Features
-
-* **gui:** replace the tray "Exit Nextcloud" item with "Close tray icon (keep syncing)" and "Disconnect and exit", which unmounts before stopping the daemons ([966edbc](https://github.com/rgon/ncrsDesktop/commit/966edbc674a4db480d8272dc6992a1a0f6c6e920))
-
-
-### Bug Fixes
-
-* **core:** a server that is down at mount time no longer fails the mount: it comes up offline and goes online when the server answers ([306a9b1](https://github.com/rgon/ncrsDesktop/commit/306a9b1fea9da31a8a237cb19be19abb7bd5d583))
-* **fuse:** make the mount root and unlisted folders follow the server's oc:permissions ([f4d01ca](https://github.com/rgon/ncrsDesktop/commit/f4d01ca11d1b3326f7484f57946543147f0c4f6b))
-* **gui:** a mount that fails to start says why, in the app and as a notification, and a manual remount is not refused by an old start limit ([6a3ec36](https://github.com/rgon/ncrsDesktop/commit/6a3ec3602cb51f59b60161a9721397f1ae174390))
-* **packaging:** installing or upgrading moves running daemons onto the new binary with their mounts kept, and the GUI asks to be reopened ([f2ac7bc](https://github.com/rgon/ncrsDesktop/commit/f2ac7bc306c6ecd12c2f9c9ab26dd6bf768e6dcc))
-* **preview:** a listed folder's thumbnails are no longer dropped by a full queue, a failing server, a partial listing, files added meanwhile or a file manager's item counts ([08a6587](https://github.com/rgon/ncrsDesktop/commit/08a658743c152f353735b1c0c7f891b6d4573e48))
-* **preview:** thumbnails appear after one listing: notify the file manager with an event it watches, retry transient failures and fetch each preview once ([270ae34](https://github.com/rgon/ncrsDesktop/commit/270ae343614b0060b6c9c7edd064f4a8fbcf9801))
-* **read:** retry ranged GETs answered 429, 502, 503 or 504 instead of failing the read ([800bfb6](https://github.com/rgon/ncrsDesktop/commit/800bfb66a0adbf277a3a3049cfb303d983d662f2))
-
-## [0.1.100](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.99...ncrs-v0.1.100) (2026-12-26)
+## [0.1.101](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.96...ncrs-v0.1.101) (2026-12-26)
 
 
 ### Features
