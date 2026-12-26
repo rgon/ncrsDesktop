@@ -249,6 +249,38 @@
     }
 
     #[test]
+    fn root_and_unparented_dirs_follow_their_own_permissions() {
+        let mut cache = make_test_cache();
+        let root = PathBuf::from("/");
+        // Not listed yet: today's 0755, which the kernel must not keep.
+        let (attr, ttl) = cache.root_attr();
+        assert_eq!((attr.perm, ttl), (0o755, Duration::ZERO));
+        assert!(cache.nc_dir_perms(1).is_none());
+        // Listed by a server that sends no permissions, or an empty element.
+        cache.put_dir_cache(root.clone(), None, Some(make_dir_entry_with_perms("", "", None)), vec![]);
+        let (attr, ttl) = cache.root_attr();
+        assert_eq!((attr.perm, ttl), (0o755, TTL));
+        cache.put_dir_cache(root.clone(), None, Some(make_dir_entry_with_perms("", "", Some(""))), vec![]);
+        assert!(cache.nc_dir_perms(1).is_none());
+        // Read only.
+        cache.put_dir_cache(root, None, Some(make_dir_entry_with_perms("", "", Some("G"))), vec![]);
+        let (attr, ttl) = cache.root_attr();
+        assert_eq!((attr.ino.0, attr.perm, ttl), (1, 0o555, TTL));
+        assert_eq!(cache.nc_dir_perms(1).as_deref(), Some("G"));
+        // Never unreadable, without "G" too; write bits still follow.
+        for (perms, mode) in [("CK", 0o755), ("D", 0o755), ("SR", 0o555), ("RGDNVCK", 0o755)] {
+            cache.put_dir_cache(PathBuf::from("/"), None, Some(make_dir_entry_with_perms("", "", Some(perms))), vec![]);
+            assert_eq!(cache.root_attr().0.perm, mode, "{}", perms);
+        }
+        // A directory whose parent listing is gone.
+        let dir = PathBuf::from("/Gone/Shared");
+        let ino = cache.allocate_inode(dir.clone());
+        cache.put_dir_cache(dir.clone(), None, Some(make_dir_entry_with_perms("/Gone", "Shared", Some("G"))), vec![]);
+        assert_eq!(cache.own_dir_attr(ino, &dir).perm, 0o555);
+        assert_eq!(cache.nc_dir_perms(ino).as_deref(), Some("G"));
+    }
+
+    #[test]
     fn evict_cleanup_removes_only_empty_directories_below_the_root() {
         let root = std::env::temp_dir().join(format!("ncrs-evict-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

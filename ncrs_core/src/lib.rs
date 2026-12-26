@@ -3220,15 +3220,41 @@ impl FsCache {
     }
 
     /// Returns the NC oc:permissions string for a directory by looking it up in its
-    /// parent's cached listing.  Returns None if the entry is not yet cached (in
-    /// which case the caller should allow the operation and let the server enforce).
+    /// parent's cached listing, else in its own (the root has no parent).  Returns
+    /// None if neither is cached or the server sends none (in which case the caller
+    /// should allow the operation and let the server enforce).
     pub(crate) fn nc_dir_perms(&self, dir_inode: u64) -> Option<String> {
         let dir_path = self.get_path(dir_inode)?;
-        let parent = dir_path.parent()?.to_path_buf();
-        self.get_cached_dir_readonly(&parent)?
-            .iter()
-            .find(|e| e.path == dir_path)
-            .and_then(|e| e.ext.str("permissions").map(str::to_string))
+        let listed = dir_path.parent()
+            .and_then(|parent| self.get_cached_dir_readonly(parent))
+            .and_then(|files| files.iter()
+                .find(|e| e.path == dir_path)
+                .and_then(|e| e.ext.str("permissions").map(str::to_string)));
+        listed.or_else(|| self.self_permissions(&dir_path).map(str::to_string))
+            .filter(|p| !p.is_empty())
+    }
+
+    /// oc:permissions from a directory's own PROPFIND entry.
+    fn self_permissions(&self, dir: &Path) -> Option<&str> {
+        self.dir_cache.get(dir)?.self_entry.as_ref()?.ext.str("permissions")
+    }
+
+    /// Attributes of a directory answered without its entry in a parent listing.
+    fn own_dir_attr(&self, inode: u64, dir: &Path) -> FileAttr {
+        FileAttr { perm: perms_to_mode(self.self_permissions(dir), true), ..make_dir_attr(inode) }
+    }
+
+    /// The root's attributes, and how long the kernel may keep them. Until "/" is
+    /// listed they are a guess it must not cache: under `default_permissions` a
+    /// cached 0755 lets a create through on a read-only server.
+    ///
+    /// The root is always readable, whatever it says (the added "G"): an unreadable
+    /// one hides the whole mount. Only its write bits follow the permissions.
+    fn root_attr(&self) -> (FileAttr, Duration) {
+        let root = Path::new("/");
+        let ttl = if self.dir_cache.contains_key(root) { TTL } else { Duration::ZERO };
+        let perms = self.self_permissions(root).filter(|p| !p.is_empty()).map(|p| format!("G{p}"));
+        (FileAttr { perm: perms_to_mode(perms.as_deref(), true), ..make_dir_attr(1) }, ttl)
     }
 
     fn cached_dir_etag(&self, path: &Path) -> Option<String> {
@@ -4947,26 +4973,6 @@ fn make_unknown_file_attr(inode: u64, size: u64) -> FileAttr {
         kind: FileType::RegularFile,
         perm: 0o644,
         nlink: 1,
-        uid: proc_uid(),
-        gid: proc_gid(),
-        rdev: 0,
-        flags: 0,
-        blksize: 512,
-    }
-}
-
-fn root_attr() -> FileAttr {
-    FileAttr {
-        ino: INodeNo(1),
-        size: 0,
-        blocks: 0,
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
-        crtime: UNIX_EPOCH,
-        kind: FileType::Directory,
-        perm: 0o755,
-        nlink: 2,
         uid: proc_uid(),
         gid: proc_gid(),
         rdev: 0,
@@ -7092,7 +7098,8 @@ impl NextCloudFs {
 
     fn getattr(&self, _req: &Req, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         if ino.0 == 1 {
-            reply.attr(&TTL, &root_attr());
+            let (attr, ttl) = self.cache.safe_lock().root_attr();
+            reply.attr(&ttl, &attr);
             return;
         }
 
@@ -7131,8 +7138,9 @@ impl NextCloudFs {
                 Some(files) => Some(files),
                 None => {
                     if c.dir_cache.contains_key(&path) || path == Path::new("/") {
+                        let attr = c.own_dir_attr(ino.0, &path);
                         drop(c);
-                        reply.attr(&TTL, &make_dir_attr(ino.0));
+                        reply.attr(&TTL, &attr);
                         return;
                     }
                     None
