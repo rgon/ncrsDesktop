@@ -1,29 +1,5 @@
 # Changelog
 
-## [0.1.99](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.98...ncrs-v0.1.99) (2026-12-24)
-
-
-### Features
-
-* **gui:** replace the tray "Exit Nextcloud" item with "Close tray icon (keep syncing)" and "Disconnect and exit", which unmounts before stopping the daemons ([93ad87f](https://github.com/rgon/ncrsDesktop/commit/93ad87ffbce7c9743dbe559ddc705905f66e7b22))
-
-## [0.1.98](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.97...ncrs-v0.1.98) (2026-12-23)
-
-
-### Bug Fixes
-
-* **preview:** a listed folder's thumbnails are no longer dropped by a full queue, a failing server, a partial listing, files added meanwhile or a file manager's item counts ([793bbf3](https://github.com/rgon/ncrsDesktop/commit/793bbf3011a74d1f6aff304b90a562099cf0a955))
-
-## [0.1.97](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.96...ncrs-v0.1.97) (2026-12-23)
-
-
-### Bug Fixes
-
-* **core:** a server that is down at mount time no longer fails the mount: it comes up offline and goes online when the server answers ([8052946](https://github.com/rgon/ncrsDesktop/commit/8052946de4a3c9a813e666df215d50371a764989))
-* **gui:** a mount that fails to start says why, in the app and as a notification, and a manual remount is not refused by an old start limit ([6a3ec36](https://github.com/rgon/ncrsDesktop/commit/6a3ec3602cb51f59b60161a9721397f1ae174390))
-* **packaging:** installing or upgrading moves running daemons onto the new binary with their mounts kept, and the GUI asks to be reopened ([f2ac7bc](https://github.com/rgon/ncrsDesktop/commit/f2ac7bc306c6ecd12c2f9c9ab26dd6bf768e6dcc))
-* **preview:** thumbnails appear after one listing: notify the file manager with an event it watches, retry transient failures and fetch each preview once ([270ae34](https://github.com/rgon/ncrsDesktop/commit/270ae343614b0060b6c9c7edd064f4a8fbcf9801))
-
 ## [0.1.96](https://github.com/rgon/ncrsDesktop/compare/ncrs-v0.1.95...ncrs-v0.1.96) (2026-12-23)
 
 
