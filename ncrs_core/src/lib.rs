@@ -245,12 +245,43 @@ const NOT_A_DIRECTORY_ERR: &str = "not a directory";
 /// Error for a lookup the DNS pool refused (`http_clients::is_dns_refusal`).
 /// Matches neither network-down classifier: answered EAGAIN, never offline.
 const DNS_BUSY_ERR: &str = "range read: name lookup refused (lookup pool busy)";
+/// What a wait for a busy server must leave of a range open's deadline for the
+/// request that follows it.
+const RETRY_REQUEST_MARGIN: Duration = Duration::from_secs(1);
 
-/// Whether a range-open error means "try again shortly" (daemon busy, server slow,
-/// offline blip) rather than a wrong answer: waiters get EAGAIN for these.
+/// Whether a range-open error means "try again shortly" (daemon busy, server slow
+/// or briefly unavailable, offline blip) rather than a wrong answer: waiters get EAGAIN for these.
 fn is_retry_later_err(e: &str) -> bool {
     e == READ_SLOTS_BUSY_ERR || e == READ_HEADER_TIMEOUT_ERR || e == OFFLINE_READ_ERR || e == DNS_BUSY_ERR
-        || read_err_is_network_down(e)
+        || transient_server_code(e).is_some() || read_err_is_network_down(e)
+}
+
+/// The statuses that ask to be tried again: rate limiting and a gateway whose
+/// backend is briefly unavailable. Any other error status (500 and 501 included: a
+/// server may fail only ranged GETs) is a verdict on the request.
+fn is_transient_status(code: u16) -> bool {
+    matches!(code, 429 | 502..=504)
+}
+
+/// The status of an error for which `is_transient_status` holds.
+fn transient_server_code(e: &str) -> Option<u16> {
+    backend::server_error_code(e).filter(|c| is_transient_status(*c))
+}
+
+/// Shows in the GUI a download given up on because the server stayed unavailable.
+fn push_transient_server_error(log: &ErrorLog, path: &Path, e: &str) {
+    if let Some(code) = transient_server_code(e) {
+        push_error(log, path.to_path_buf(), SyncErrorKind::ServerError(code), format!("download failed: {}", e));
+    }
+}
+
+/// The wait a `Retry-After` header asks for, given in seconds or as a date.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let v = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    match v.parse::<u64>() {
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => Some(httpdate::parse_http_date(v).ok()?.duration_since(SystemTime::now()).unwrap_or_default()),
+    }
 }
 
 /// Asks the connectivity monitor to probe the server now rather than at its next
@@ -5465,6 +5496,7 @@ impl NextCloudFs {
         let cache = self.cache.clone();
         let dirty = self.dirty.clone();
         let notifier_slot = self.notifier_slot.clone();
+        let elog = self.error_log.clone();
         let path = path.to_path_buf();
         let submitted = bg::STREAM.submit(move || {
             // Clears `lookahead_inflight` on every exit from here on, unwinding included.
@@ -5477,7 +5509,7 @@ impl NextCloudFs {
                 dirty,
                 notifier_slot,
             };
-            run_lookahead(&conn, &open_files, &tmap, &path, fh, file_size, plan, slot);
+            run_lookahead(&conn, &open_files, &tmap, &path, fh, file_size, plan, slot, &elog);
         });
         // A refused job was dropped unrun, and with it the slot and the budget.
         if submitted.is_err() {
@@ -8170,6 +8202,7 @@ impl NextCloudFs {
                                 extras: extras.into_iter().map(|(p, t)| (p.into_owned(&conn.read_throttle), t)).collect(),
                                 plan,
                                 pin: pin.clone(),
+                                elog: elog.clone(),
                                 finish,
                             }
                             .spawn();
@@ -8205,6 +8238,13 @@ impl NextCloudFs {
                 Err(e) if e == READ_HEADER_TIMEOUT_ERR => {
                     // Already probed and quarantined in do_range_read_stream.
                     log::warn!("read {} at {}: {} — EAGAIN", path.display(), off, e);
+                    reply.error(Errno::EAGAIN);
+                }
+                Err(e) if transient_server_code(&e).is_some() => {
+                    // Still unavailable after do_range_read_stream's retries. No
+                    // whole-file fallback: that asks a busy server for far more.
+                    log::warn!("read {} at {}: {} — EAGAIN", path.display(), off, e);
+                    push_transient_server_error(&elog, &path, &e);
                     reply.error(Errno::EAGAIN);
                 }
                 Err(e) if e == READ_SLOTS_BUSY_ERR => {
@@ -9899,7 +9939,9 @@ enum Slot<'a> {
     Held { permit: ThrottleGuard<'a>, spare: usize },
 }
 
-/// Opens a range GET for `size` bytes at `offset`, retrying transport failures.
+/// Opens a range GET for `size` bytes at `offset`, retrying transport failures and
+/// transient statuses (`is_transient_status`), the latter no sooner than their
+/// `Retry-After`; one that asks for longer than the deadline leaves is given up on.
 ///
 /// Every attempt holds a `read_throttle` slot and goes out on that slot's own read
 /// client, so it never shares a connection with another download. Slots are taken
@@ -9907,6 +9949,14 @@ enum Slot<'a> {
 /// read). Everything here — slot waits, attempts, backoff — is bounded by
 /// `deadline`, so a caller holding a FUSE reply always gets an answer; running out
 /// of slots returns [`READ_SLOTS_BUSY_ERR`].
+///
+/// A transient status (and 507, for ENOSPC) comes back as the typed `server error
+/// NNN` string, any other as "range read returned NNN": neither carries the offset,
+/// which `error_to_errno` would read a status in. While waiting no slot is held,
+/// and `still_wanted` is asked before the wait and every SUPERSEDE_CHECK_EVERY
+/// during it: false gives up with that error. It is also where a caller hands back
+/// any other slot it holds.
+#[allow(clippy::too_many_arguments)]
 fn do_range_read_stream<'a>(
     conn: &'a ConnInfo,
     path: &Path,
@@ -9915,6 +9965,7 @@ fn do_range_read_stream<'a>(
     size: usize,
     slot: Slot<'a>,
     deadline: Instant,
+    mut still_wanted: impl FnMut() -> bool,
 ) -> Result<(reqwest::blocking::Response, ThrottleGuard<'a>), String> {
     // Offline is not a verdict on this read yet: give a blip the remainder of the
     // grace window to clear before refusing, and refuse with a *transient* error so
@@ -9970,16 +10021,53 @@ fn do_range_read_stream<'a>(
                         .and_then(parse_content_range_span);
                     return match range {
                         Some((first, last)) if first == offset && last <= end => Ok((resp, permit)),
-                        other => Err(format!(
-                            "range read for bytes {}-{} got Content-Range {:?}", offset, end, other,
-                        )),
+                        // The numbers stay out of the error: `error_to_errno`
+                        // would read a status in an offset.
+                        other => {
+                            log::warn!("range read {} for bytes {}-{} got Content-Range {:?}", path.display(), offset, end, other);
+                            Err("range read: got another range than asked".into())
+                        }
                     };
                 }
-                return if status == reqwest::StatusCode::OK && offset == 0 {
-                    Ok((resp, permit))
-                } else {
-                    Err(format!("range read returned {} for offset {}", status, offset))
-                };
+                if status == reqwest::StatusCode::OK && offset == 0 {
+                    return Ok((resp, permit));
+                }
+                if status.is_success() {
+                    return Err(format!("range read answered {} instead of 206", status));
+                }
+                let code = status.as_u16();
+                if !is_transient_status(code) {
+                    return Err(match code {
+                        507 => backend::BackendReadError::Server(code, "range read".into()).to_string(),
+                        _ => format!("range read returned {}", status),
+                    });
+                }
+                let err = backend::BackendReadError::Server(code, "range read".into()).to_string();
+                let asked = retry_after(resp.headers()).unwrap_or_default();
+                // Neither the connection nor the slot is held through the wait.
+                drop(resp);
+                drop(permit);
+                // Never sooner than without the header (0, a past date); and a wait
+                // that does not fit is not cut short, which would ask again early.
+                let wait = asked.max(delay);
+                let room = deadline.saturating_duration_since(Instant::now()).saturating_sub(RETRY_REQUEST_MARGIN);
+                if attempt == 2 || wait > room {
+                    return Err(err);
+                }
+                log::warn!("range read {} got {} (attempt {}/3) — retrying in {:?}",
+                    path.display(), status, attempt + 1, wait);
+                let until = Instant::now() + wait;
+                loop {
+                    if !still_wanted() {
+                        return Err(err);
+                    }
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    thread::sleep(left.min(SUPERSEDE_CHECK_EVERY));
+                }
+                delay = (delay * 2).min(Duration::from_secs(4));
             }
             Err(e) if crate::http_clients::is_dns_refusal(&e) => {
                 // Our own lookup pool could not take the lookup: a busy daemon, not an
@@ -10135,15 +10223,19 @@ fn open_window<'a>(conn: &'a ConnInfo, path: &Path, req: WindowRequest<'a>) -> R
     extras.truncate(plan.len() - 1);
     let (resp, permit) = do_range_read_stream(
         conn, path, &pin, start, plan[0].len as usize, Slot::Held { permit: primary, spare }, deadline,
+        // Told to wait: hand the other segments' slots back and do not fan out.
+        || { extras.clear(); true },
     )?;
     let total = resp.headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range_total)
         .or_else(|| if start == 0 && resp.status() == reqwest::StatusCode::OK { resp.content_length() } else { None });
-    if plan.len() > 1 && (resp.status() != reqwest::StatusCode::PARTIAL_CONTENT || total != Some(file_size)) {
+    if plan.len() > 1 && (extras.len() + 1 < plan.len()
+        || resp.status() != reqwest::StatusCode::PARTIAL_CONTENT || total != Some(file_size))
+    {
         log::info!(
-            "{}: server size {:?} differs from cached {} (or no 206) — fetching this window as one segment",
+            "{}: server asked to wait, gave no 206, or its size {:?} differs from cached {} — fetching this window as one segment",
             path.display(), total, file_size,
         );
         extras.clear();
@@ -10204,6 +10296,7 @@ struct WindowPump<'a> {
     /// The file's length as the server stated it (`OpenedWindow::total`).
     total: Option<u64>,
     pin: &'a VersionPin,
+    elog: &'a ErrorLog,
 }
 
 /// Marks a window finished — `done`, waiters woken, TRANSFERS entry gone — when
@@ -10258,6 +10351,34 @@ impl<'a> WindowPump<'a> {
         let Some(of) = ofs.get(&self.fh) else { return true };
         let holds = |b: &Option<ReadAheadBuf>| b.as_ref().is_some_and(|b| Arc::ptr_eq(&b.stream, self.shared));
         !(holds(&of.buf) || holds(&of.next_buf) || holds(&of.prev_buf))
+    }
+
+    /// Whether a segment waiting on a transient status should still ask again.
+    fn still_wanted(&self) -> bool {
+        // Unlocked before superseded(), which takes the same lock.
+        let halted = self.shared.0.lock().unwrap().halted();
+        !halted && !self.superseded()
+    }
+
+    /// A segment could not be (re)opened: the window halts, as retry-later when
+    /// trying again can help. A server that stayed unavailable for a window somebody
+    /// still wants is shown in the GUI.
+    fn give_up(&self, e: &str) {
+        if self.still_wanted() {
+            push_transient_server_error(self.elog, self.path, e);
+        }
+        if is_retry_later_err(e) {
+            self.stop_window();
+        } else {
+            self.break_window();
+        }
+    }
+
+    /// A segment's request just opened, possibly after a wait:
+    /// that wait is not the window trickling, so `window_crawling` starts over.
+    fn restart_progress_clock(&self) {
+        let mut ss = self.shared.0.lock().unwrap();
+        ss.progress_mark = (Instant::now(), ss.received() as u64);
     }
 
     /// A segment gave up for good: nothing past its hole can ever reach readers,
@@ -10376,12 +10497,13 @@ impl<'a> WindowPump<'a> {
                 let held = _permit.take().expect("set just above");
                 let deadline = Instant::now() + RANGE_OPEN_BUDGET;
                 match do_range_read_stream(self.conn, self.path, self.pin, self.start + seg.at, seg.len as usize,
-                    Slot::Held { permit: held, spare: self.spare }, deadline)
+                    Slot::Held { permit: held, spare: self.spare }, deadline, || self.still_wanted())
                 {
                     // Only a 206 is the part asked for; a 200 would be the file from byte 0.
                     Ok((r, p)) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
                         slot = p.slot();
                         _permit = Some(p);
+                        self.restart_progress_clock();
                         Some(r)
                     }
                     Ok((r, _)) => {
@@ -10392,11 +10514,7 @@ impl<'a> WindowPump<'a> {
                         log::warn!("segment {} of {} failed to open: {}", idx, self.path.display(), e);
                         // A busy daemon or a slow server is worth retrying; anything
                         // else is the server answering wrongly.
-                        if is_retry_later_err(&e) {
-                            self.stop_window();
-                        } else {
-                            self.break_window();
-                        }
+                        self.give_up(&e);
                         return;
                     }
                 }
@@ -10526,7 +10644,7 @@ impl<'a> WindowPump<'a> {
                     }
                     let deadline = Instant::now() + RANGE_OPEN_BUDGET;
                     match do_range_read_stream(self.conn, self.path, self.pin, self.start + seg.at + got, remaining as usize,
-                        Slot::Take { spare: self.spare }, deadline)
+                        Slot::Take { spare: self.spare }, deadline, || self.still_wanted())
                     {
                         // Only a 206 is the tail we asked for. A 200 is the whole file
                         // from byte 0, and appending it here would corrupt the window.
@@ -10534,6 +10652,7 @@ impl<'a> WindowPump<'a> {
                             slot = new_permit.slot();
                             resp = Some(new_resp);
                             _permit = Some(new_permit);
+                            self.restart_progress_clock();
                         }
                         Ok((new_resp, _)) => {
                             log::warn!("read-ahead resume for {} got {} instead of 206, giving up", self.path.display(), new_resp.status());
@@ -10541,11 +10660,7 @@ impl<'a> WindowPump<'a> {
                         }
                         Err(resume_err) => {
                             log::warn!("read-ahead resume for {} failed: {}", self.path.display(), resume_err);
-                            if is_retry_later_err(&resume_err) {
-                                self.stop_window();
-                            } else {
-                                self.break_window();
-                            }
+                            self.give_up(&resume_err);
                         }
                     }
                 }
@@ -10579,13 +10694,14 @@ struct PumpJob {
     extras: Vec<(OwnedSlot, bg::SegmentThread)>,
     plan: Vec<Segment>,
     pin: VersionPin,
+    elog: ErrorLog,
     /// Runs after the body, with the bytes the window ended up holding.
     finish: Box<dyn FnOnce(usize) + Send>,
 }
 
 impl PumpJob {
     fn run(self) {
-        let PumpJob { conn, path, fh, open_files, tmap, tkey, shared, start, spare, total, resp, permit, extras, plan, pin, finish } = self;
+        let PumpJob { conn, path, fh, open_files, tmap, tkey, shared, start, spare, total, resp, permit, extras, plan, pin, elog, finish } = self;
         let permit = permit.bind(&conn.read_throttle);
         let extras = extras.into_iter().map(|(s, t)| (s.bind(&conn.read_throttle), t)).collect();
         let n = WindowPump {
@@ -10600,6 +10716,7 @@ impl PumpJob {
             spare,
             total,
             pin: &pin,
+            elog: &elog,
         }
         .run((resp, permit), extras, &plan);
         finish(n);
@@ -10652,6 +10769,7 @@ fn run_lookahead(
     file_size: u64,
     plan: LookaheadPlan,
     slot: OwnedSlot,
+    elog: &ErrorLog,
 ) {
     let LookaheadPlan { after, start, len, budget } = plan;
     let primary = slot.bind(&conn.read_throttle);
@@ -10727,6 +10845,7 @@ fn run_lookahead(
         spare: LOOKAHEAD_SPARE_SLOTS,
         total,
         pin: &pin,
+        elog,
     }
     .run((resp, permit), extras, &segments);
     log::debug!("look-ahead {} at {}: {} of {} bytes", path.display(), start, got, target);

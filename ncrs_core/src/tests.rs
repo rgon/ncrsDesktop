@@ -3718,3 +3718,244 @@ mod upload_order_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+#[cfg(test)]
+mod busy_server_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PARTIAL: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
+
+    fn status(line: &str, extra: &str) -> String {
+        format!("HTTP/1.1 {}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", line, extra)
+    }
+
+    fn busy(retry_after: impl std::fmt::Display) -> String {
+        status("503 Service Unavailable", &format!("Retry-After: {}\r\n", retry_after))
+    }
+
+    /// A mount's connection to a server that sends `script`, one response per
+    /// request, after the 207 the backend's constructor asks for. Also returns how
+    /// many of the script's responses were asked for.
+    #[allow(clippy::disallowed_methods)] // test scaffolding, not daemon threads
+    fn conn_to(script: Vec<String>) -> (ConnInfo, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            let probe = status("207 Multi-Status", "");
+            for (i, response) in std::iter::once(probe).chain(script).enumerate() {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if i > 0 {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        let mk = || reqwest::blocking::Client::builder().build().unwrap();
+        let reads = vec![mk(), mk(), mk(), mk()];
+        let clients = crate::http_clients::HttpClients::new(mk(), reads.clone(), mk(), reads, false);
+        let creds = crate::auth::Credentials::Basic { username: "u".into(), password: "p".into() };
+        let backend = crate::nextcloud::NextcloudBackend::new(url.clone(), url.clone(), creds.clone(), clients.clone()).unwrap();
+        let flag = || Arc::new(AtomicBool::new(false));
+        let conn = ConnInfo {
+            backend: Arc::new(backend),
+            served: Default::default(),
+            base_url: url.clone(),
+            webdav_url: url,
+            creds,
+            mount_point: PathBuf::new(),
+            clients,
+            optimistic_listing: false,
+            dir_cache_max_stale: None,
+            notify_push_connected: flag(),
+            throttle: Arc::new(Throttle::new(4)),
+            read_throttle: Arc::new(Throttle::new(4)),
+            prefetch_throttle: Arc::new(Throttle::new(4)),
+            is_offline: flag(),
+            offline_since: Arc::new(Mutex::new(None)),
+            active_streams: Arc::new(Default::default()),
+            deferred_invalidation: flag(),
+            probe_soon: flag(),
+            shutdown: flag(),
+            paused: flag(),
+            passthrough_enabled: flag(),
+            passthrough_capable: flag(),
+            backoff: Arc::new(backoff::PathBackoff::new()),
+            breaker: Arc::new(backoff::ServerBreaker::new()),
+            walkers: Arc::new(walkers::WalkerTracker::new(false, 1)),
+        };
+        (conn, hits)
+    }
+
+    fn open(conn: &ConnInfo, offset: u64, budget: Duration, waiting: impl FnMut() -> bool) -> Result<u16, String> {
+        do_range_read_stream(conn, Path::new("/x.mov"), &VersionPin::default(), offset, 4,
+            Slot::Take { spare: 0 }, Instant::now() + budget, waiting)
+            .map(|(r, _)| r.status().as_u16())
+    }
+
+    #[test]
+    fn a_busy_server_is_asked_again_after_retry_after_with_no_slot_held() {
+        let (conn, hits) = conn_to(vec![busy(1), status("429 Too Many Requests", "Retry-After: 0\r\n"), PARTIAL.into()]);
+        let t0 = Instant::now();
+        let got = open(&conn, 0, Duration::from_secs(20), || {
+            assert_eq!(conn.read_throttle.state.safe_lock().in_use, 0, "no slot is held through the wait");
+            true
+        });
+        assert_eq!(got, Ok(206));
+        // 1 s as asked, then the second backoff step despite "0".
+        assert!(t0.elapsed() >= Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_server_still_busy_is_retry_later_whatever_the_offset_and_never_offline() {
+        let (conn, hits) = conn_to(vec![busy(0), busy(0), busy(0)]);
+        // An offset whose digits read as a 403.
+        let e = open(&conn, 4_030_000, Duration::from_secs(20), || true).unwrap_err();
+        assert!(is_retry_later_err(&e), "{}", e);
+        assert_eq!(format!("{:?}", error_to_errno(&e)), format!("{:?}", Errno::EAGAIN), "{}", e);
+        assert!(!read_err_is_network_down(&e) && !conn.is_offline.load(Ordering::Relaxed));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_retry_after_longer_than_the_deadline_leaves_is_given_up_on_at_once() {
+        let (conn, hits) = conn_to(vec![busy(600), PARTIAL.into()]);
+        let t0 = Instant::now();
+        let e = open(&conn, 0, Duration::from_secs(20), || true).unwrap_err();
+        assert!(is_retry_later_err(&e), "{}", e);
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "neither waited for nor asked early");
+    }
+
+    #[test]
+    fn a_retry_after_of_zero_or_in_the_past_still_backs_off() {
+        let (conn, hits) = conn_to(vec![busy(0), busy("Mon, 12 May 2025 10:00:00 GMT"), PARTIAL.into()]);
+        let t0 = Instant::now();
+        assert_eq!(open(&conn, 0, Duration::from_secs(20), || true), Ok(206));
+        assert!(t0.elapsed() >= Duration::from_millis(1500), "{:?}", t0.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn rate_limits_and_gateway_statuses_are_retried() {
+        for line in ["429 Too Many Requests", "502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout"] {
+            let (conn, hits) = conn_to(vec![status(line, ""), PARTIAL.into()]);
+            assert_eq!(open(&conn, 0, Duration::from_secs(20), || true), Ok(206), "{}", line);
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{}", line);
+        }
+    }
+
+    #[test]
+    fn another_error_status_is_a_verdict_classified_by_its_status_alone() {
+        for (line, errno) in [
+            ("401 Unauthorized", Errno::EACCES),
+            ("404 Not Found", Errno::ENOENT),
+            ("416 Range Not Satisfiable", Errno::EIO),
+            ("500 Internal Server Error", Errno::EIO),
+            ("501 Not Implemented", Errno::EIO),
+            ("505 HTTP Version Not Supported", Errno::EIO),
+            ("507 Insufficient Storage", Errno::ENOSPC),
+        ] {
+            let (conn, hits) = conn_to(vec![status(line, "Retry-After: 0\r\n")]);
+            // An offset whose digits read as a 403.
+            let e = open(&conn, 4_030_000, Duration::from_secs(20), || true).unwrap_err();
+            // Neither retried nor answered in place of the whole-file fallback.
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{}", line);
+            assert!(!is_retry_later_err(&e) && transient_server_code(&e).is_none(), "{}", e);
+            assert!(!read_err_is_network_down(&e), "{}", e);
+            assert_eq!(format!("{:?}", error_to_errno(&e)), format!("{:?}", errno), "{}", e);
+        }
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        let header = |v: &str| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("retry-after", v.parse().unwrap());
+            h
+        };
+        assert_eq!(retry_after(&header("5")), Some(Duration::from_secs(5)));
+        assert_eq!(retry_after(&header("Mon, 12 May 2025 10:00:00 GMT")), Some(Duration::ZERO));
+        assert_eq!(retry_after(&header("soon")), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    /// Runs an extra segment of a 4-byte window against `conn`, with `waiters`
+    /// READs parked on it (none, and no handle: the window is superseded).
+    /// Returns the window's bytes, `stopped`, `broken` and the statuses shown in the GUI.
+    fn run_segment(conn: &ConnInfo, waiters: usize) -> (Vec<u8>, bool, bool, Vec<u16>) {
+        let plan = [Segment { at: 0, len: 4, last: true }];
+        let shared = Arc::new((Mutex::new(StreamState::new(Vec::new(), &plan, BufferReservation(0))), Condvar::new()));
+        shared.0.lock().unwrap().waiters = waiters;
+        let open_files = Mutex::new(HashMap::new());
+        let tmap = TransferMap::default();
+        let pin = VersionPin::default();
+        let elog = ErrorLog::default();
+        let permit = conn.read_throttle.acquire_timeout(Duration::from_secs(1)).unwrap();
+        WindowPump {
+            conn,
+            path: Path::new("/x.mov"),
+            fh: 1,
+            open_files: &open_files,
+            tmap: &tmap,
+            tkey: (PathBuf::from("/x.mov"), 1),
+            shared: &shared,
+            start: 0,
+            spare: 0,
+            total: Some(4),
+            pin: &pin,
+            elog: &elog,
+        }
+        .segment(0, plan[0], None, permit, 0);
+        let shown = elog.lock().unwrap().iter()
+            .filter_map(|e| match e.kind {
+                SyncErrorKind::ServerError(code) => Some(code),
+                _ => None,
+            })
+            .collect();
+        let ss = shared.0.lock().unwrap();
+        (ss.data.clone(), ss.stopped, ss.broken, shown)
+    }
+
+    #[test]
+    fn a_segment_waits_out_a_busy_server() {
+        let (conn, _) = conn_to(vec![busy(0), PARTIAL.into()]);
+        assert_eq!(run_segment(&conn, 1), (b"abcd".to_vec(), false, false, vec![]));
+    }
+
+    #[test]
+    fn a_segment_the_server_stays_busy_for_is_stopped_not_broken() {
+        let (conn, hits) = conn_to(vec![busy(0), busy(0), busy(0)]);
+        assert_eq!(run_segment(&conn, 1), (Vec::new(), true, false, vec![503]));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_segment_answered_501_breaks_the_window() {
+        let (conn, hits) = conn_to(vec![status("501 Not Implemented", "")]);
+        assert_eq!(run_segment(&conn, 1), (Vec::new(), false, true, vec![]));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_superseded_segment_does_not_wait_for_a_busy_server() {
+        // A wait that fits the segment's budget, so only being superseded cuts it.
+        let (conn, hits) = conn_to(vec![busy(20), PARTIAL.into()]);
+        let t0 = Instant::now();
+        assert_eq!(run_segment(&conn, 0), (Vec::new(), true, false, vec![]));
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
